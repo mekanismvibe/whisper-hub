@@ -11,6 +11,7 @@ import logging
 import secrets
 import socket
 import sqlite3
+import threading
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -29,7 +30,15 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartParser
 from starlette.middleware.gzip import GZipMiddleware
 
-from . import __version__, catalog, cuda, hardware
+from . import __version__, catalog, cuda, forwarding, hardware, live, notes, webapp
+from . import jobs as jobs_module
+from .forwarding import Forwarder
+from .jobs import JobManager
+from .cleanup import APPLIED as CLEANUP_APPLIED
+from .cleanup import FAILED as CLEANUP_FAILED
+from .cleanup import OFF as CLEANUP_OFF
+from .cleanup import WARN_NOT_CONFIGURED, WARN_UNKNOWN_PROFILE, CleanupOutcome, TextCleaner
+from .options import RequestOptions, parse_request_options
 from .auth import (
     LoginLimiter,
     constant_time_equals,
@@ -46,7 +55,14 @@ from .config import DEVICE_KINDS, Config
 from .db import Database, decode_cursor, encode_cursor
 from .engine import EngineProtocol, TranscriptionResult, WhisperEngine
 from .languages import LANGUAGE_NAMES
-from .errors import ApiError, DecodeError, EngineBusyError, PayloadTooLarge
+from .errors import (
+    ApiError,
+    AudioTooLongError,
+    DecodeError,
+    EngineBusyError,
+    PayloadTooLarge,
+    TranscriptionCancelled,
+)
 from .formats import RESPONSE_FORMATS, render_srt, render_vtt, verbose_json
 from .guides import guides_for_setup, setup_payload
 from .manager import EngineManager
@@ -61,7 +77,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 # revalidation round trip. They are computed on restart; a deploy restarts the app.
 ASSET_VERSIONS = {
     f"/static/{name}": hashlib.sha256((STATIC_DIR / name).read_bytes()).hexdigest()[:12]
-    for name in ("app.js", "style.css")
+    for name in ("app.js", "style.css", "live/live.js", "live/live.css")
 }
 INDEX_HTML = (STATIC_DIR / "index.html").read_text(encoding="utf-8").replace(
     "__APP_VERSION__", ASSET_VERSIONS["/static/app.js"]
@@ -85,7 +101,125 @@ def _base_url(request: Request) -> str:
 
 
 def _client_ip(request: Request) -> str:
+    """The peer address; uvicorn already applies X-Forwarded-For for trusted proxies."""
     return request.client.host if request.client else "unknown"
+
+
+def _clean_vocabulary(value: Any) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ApiError(400, "Vocabulary must be text.", code="invalid_vocabulary")
+    vocabulary = " ".join(value.split())
+    if len(vocabulary) > 1000:
+        raise ApiError(400, "Vocabulary must be 1000 characters or fewer.", code="invalid_vocabulary")
+    return vocabulary
+
+
+def _format_limit(seconds: float) -> str:
+    if seconds >= 120:
+        minutes = seconds / 60
+        if minutes == int(minutes):
+            return f"{int(minutes)} minute" if minutes == 1 else f"{int(minutes)} minutes"
+        return f"{minutes:.1f} minutes"
+    whole = int(seconds)
+    return f"{whole} second" if whole == 1 else f"{whole} seconds"
+
+
+def _device_vocabulary(request: Request, device: dict[str, Any]) -> str | None:
+    """The device's own words, falling back to the hub-wide default."""
+    vocabulary = (device.get("vocabulary") or "").strip()
+    if not vocabulary:
+        vocabulary = (request.app.state.config.default_vocabulary or "").strip()
+    return vocabulary or None
+
+
+async def _cached_stats(request: Request) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Database totals and the device list, refreshed at most every 10 seconds.
+
+    The dashboard polls this every 10 s and the totals scan the transcript table, so
+    the result is cached and computed off the event loop.
+    """
+    cache: dict[str, Any] = request.app.state.stats_cache
+    now = time.monotonic()
+    if cache["value"] is not None and now - cache["at"] < 10.0:
+        return cache["value"]
+    db_ = request.app.state.db
+
+    def load() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        return db_.stats(), db_.list_devices()
+
+    value = await asyncio.to_thread(load)
+    cache["value"] = value
+    cache["at"] = now
+    return value
+
+
+def _cleaner(app: Any) -> TextCleaner:
+    """The cleaner for the current settings, rebuilt after a settings change."""
+    if isinstance(app, Request):
+        app = app.app
+    config = app.state.config
+    cleaner: TextCleaner | None = getattr(app.state, "cleaner", None)
+    if cleaner is None or cleaner.config is not config:
+        cleaner = TextCleaner(config)
+        app.state.cleaner = cleaner
+    return cleaner
+
+
+async def _clean_text(request: Request, text: str) -> CleanupOutcome:
+    return await _cleaner(request.app).clean(text)
+
+
+def hub_url(app: Any) -> str | None:
+    config = app.state.config
+    return config.https_url or config.public_url or None
+
+
+async def finish_transcript(
+    app: Any,
+    device_id: int,
+    result: TranscriptionResult,
+    processing_ms: int,
+    endpoint: str,
+    user_agent: str | None = None,
+    options: RequestOptions | None = None,
+) -> tuple[dict[str, Any] | None, CleanupOutcome, str | None]:
+    """Clean up, store and forward a finished transcript.
+
+    Returns the stored row (None when there was no text, storing failed or the request
+    asked not to save), the cleanup outcome and the original text when cleanup ran.
+    ``result.text`` becomes the cleaned text. ``options`` carries a request's own
+    cleanup choice and note fields.
+    """
+    options = options or RequestOptions()
+    raw_text = result.text
+    cleanup = await _cleaner(app).clean(
+        raw_text, mode=options.cleanup, profile=options.cleanup_profile
+    )
+    if cleanup.text != raw_text:
+        result.text = cleanup.text
+    original = raw_text if cleanup.status in {CLEANUP_APPLIED, CLEANUP_FAILED} else None
+    if not options.save:
+        return None, cleanup, original
+    row = await store_transcription(
+        app,
+        device_id,
+        result,
+        processing_ms,
+        endpoint,
+        cleanup,
+        original,
+        user_agent,
+        note=options.note_fields(),
+    )
+    return row, cleanup, original
+
+
+WARNING_MESSAGES = {
+    WARN_UNKNOWN_PROFILE: "Unknown cleanup profile; the hub's default cleanup setting was used.",
+    WARN_NOT_CONFIGURED: "Text cleanup is not set up on this hub, so it was skipped.",
+}
 
 
 def _wants_json(request: Request) -> bool:
@@ -147,6 +281,8 @@ def _device_payload(device: dict[str, Any]) -> dict[str, Any]:
         "last_ip": device.get("last_ip"),
         "last_user_agent": device.get("last_user_agent"),
         "transcription_count": device.get("transcription_count", 0),
+        "audio_seconds": round(float(device.get("audio_seconds") or 0), 1),
+        "vocabulary": device.get("vocabulary") or "",
         "last_transcription_at": device.get("last_transcription_at"),
         "last_text_preview": preview,
         "last_language": device.get("last_language"),
@@ -212,6 +348,27 @@ async def _read_audio_form(request: Request) -> tuple[bytes, dict[str, str]]:
     return data, fields
 
 
+def _flag(value: str | None) -> bool:
+    return (value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _history_filters(request: Request) -> dict[str, Any]:
+    """device_id / q / starred / tag query parameters shared by the list and the export."""
+    params = request.query_params
+    device_id: int | None = None
+    if params.get("device_id"):
+        try:
+            device_id = int(params["device_id"])
+        except ValueError:
+            raise ApiError(400, "device_id must be an integer.", code="invalid_device_id") from None
+    return {
+        "device_id": device_id,
+        "q": params.get("q") or None,
+        "starred": _flag(params.get("starred")),
+        "tag": (params.get("tag") or "").strip() or None,
+    }
+
+
 def _normalize_language(value: str | None) -> str | None:
     if not value:
         return None
@@ -223,25 +380,50 @@ def _normalize_language(value: str | None) -> str | None:
     return by_name.get(value.strip().lower())
 
 
-class InferenceLimiter:
-    """Concurrency cap for model calls that can be resized while requests are in flight."""
+INTERACTIVE = "interactive"
+BULK = "bulk"
+# Clips up to this long count as dictation; anything longer (and every background job)
+# runs in the bulk lane so it cannot hold up the next short note.
+LONG_AUDIO_SECONDS = 120.0
+# Used when a container declares no duration (e.g. MediaRecorder WebM).
+LONG_AUDIO_BYTES = 8 * 1024 * 1024
 
-    def __init__(self, limit: int) -> None:
+
+class InferenceLimiter:
+    """Concurrency caps for model calls, in two lanes, resizable while requests run.
+
+    The interactive lane (dictation, live partials) gets ``limit`` slots. Long audio
+    and background jobs share one extra bulk slot instead of queueing in front of
+    dictation. CTranslate2 serves concurrent calls one 30-second window at a time, so a
+    short clip waits for at most one window of a long file rather than the whole file.
+    """
+
+    def __init__(self, limit: int, bulk_limit: int = 1) -> None:
         self.limit = limit
+        self.bulk_limit = bulk_limit
         self.active = 0
+        self.bulk_active = 0
         self.admitted = 0
         self._cond = asyncio.Condition()
 
     @asynccontextmanager
-    async def slot(self):
+    async def slot(self, lane: str = INTERACTIVE):
+        bulk = lane == BULK
         async with self._cond:
-            await self._cond.wait_for(lambda: self.active < self.limit)
-            self.active += 1
+            if bulk:
+                await self._cond.wait_for(lambda: self.bulk_active < self.bulk_limit)
+                self.bulk_active += 1
+            else:
+                await self._cond.wait_for(lambda: self.active < self.limit)
+                self.active += 1
         try:
             yield
         finally:
             async with self._cond:
-                self.active -= 1
+                if bulk:
+                    self.bulk_active -= 1
+                else:
+                    self.active -= 1
                 self._cond.notify_all()
 
     async def resize(self, limit: int) -> None:
@@ -270,6 +452,25 @@ async def _admission(request: Request):
         limiter.admitted -= 1
 
 
+def declared_duration(data: bytes) -> float | None:
+    """The container's declared duration in seconds, read from its header only."""
+    try:
+        import av
+
+        with av.open(io.BytesIO(data), mode="r", metadata_errors="ignore") as container:
+            duration = getattr(container, "duration", None)
+            return duration / 1_000_000 if duration else None
+    except Exception:
+        return None
+
+
+async def _lane_for(data: bytes) -> str:
+    duration = await asyncio.to_thread(declared_duration, data)
+    if duration is not None:
+        return BULK if duration > LONG_AUDIO_SECONDS else INTERACTIVE
+    return BULK if len(data) > LONG_AUDIO_BYTES else INTERACTIVE
+
+
 async def _transcribe(
     request: Request,
     data: bytes,
@@ -277,22 +478,38 @@ async def _transcribe(
     prompt: str | None,
     language: str | None,
     without_timestamps: bool = False,
+    vocabulary: str | None = None,
+    on_segment: Any = None,
 ) -> tuple[TranscriptionResult, int]:
     started = time.perf_counter()
+    lane = await _lane_for(data)
     try:
-        async with request.app.state.limiter.slot():
+        async with request.app.state.limiter.slot(lane):
             if await request.is_disconnected():
                 # Nobody is waiting for this text any more; don't spend GPU time on it.
                 raise ApiError(400, "The client disconnected.", code="client_disconnected")
+            kwargs: dict[str, Any] = {}
+            if on_segment is not None:
+                kwargs["on_segment"] = on_segment
             result = await asyncio.to_thread(
                 request.app.state.engine.transcribe_bytes,
                 data,
                 prompt=prompt,
                 language=language,
                 without_timestamps=without_timestamps,
+                vocabulary=vocabulary,
+                **kwargs,
             )
     except ApiError:
         raise
+    except TranscriptionCancelled:
+        raise ApiError(400, "The client disconnected.", code="client_disconnected") from None
+    except AudioTooLongError as exc:
+        raise ApiError(
+            413,
+            f"The audio is longer than the {_format_limit(exc.limit_seconds)} limit.",
+            code="audio_too_long",
+        ) from None
     except DecodeError:
         raise ApiError(400, "Could not decode the uploaded audio.", code="invalid_audio") from None
     except EngineBusyError:
@@ -307,56 +524,115 @@ async def _transcribe(
     return result, processing_ms
 
 
-def _store(
+async def store_transcription(
+    app: Any,
+    device_id: int,
+    result: TranscriptionResult,
+    processing_ms: int,
+    endpoint: str,
+    cleanup: CleanupOutcome | None = None,
+    raw_text: str | None = None,
+    user_agent: str | None = None,
+    note: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if not result.text.strip():
+        return None
+    active = cleanup is not None and cleanup.status != CLEANUP_OFF
+    try:
+        # The insert is a short write, but it shares the database with exports and
+        # history reads: keep its busy wait off the event loop.
+        row = await asyncio.to_thread(
+            app.state.db.insert_transcription,
+            device_id=device_id,
+            text=result.text,
+            raw_text=raw_text,
+            detected_language=result.detected_language,
+            language_probability=result.language_probability,
+            task=result.task,
+            audio_duration_s=result.duration_s,
+            processing_ms=processing_ms,
+            model=result.model or app.state.config.model,
+            endpoint=endpoint,
+            client_user_agent=user_agent,
+            cleanup_status=cleanup.status if active else None,
+            cleanup_model=cleanup.model if active else None,
+            cleanup_ms=cleanup.ms if active else None,
+        )
+    except sqlite3.Error as exc:
+        # The caller still gets its text; only the history entry is lost.
+        logger.error("could not store a transcription (%s)", type(exc).__name__)
+        return None
+    if row is not None and note:
+        # Title, tags and star go on before forwarding, so destinations see them too.
+        try:
+            row = await asyncio.to_thread(app.state.db.update_transcription, row["id"], **note) or row
+        except sqlite3.Error as exc:
+            logger.error("could not set note fields on a transcription (%s)", type(exc).__name__)
+    forwarder = getattr(app.state, "forwarder", None)
+    if row is not None and forwarder is not None:
+        forwarder.dispatch(row, hub_url(app))
+    return row
+
+
+async def _store(
     request: Request,
     device_id: int,
     result: TranscriptionResult,
     processing_ms: int,
     endpoint: str,
+    cleanup: CleanupOutcome | None = None,
+    raw_text: str | None = None,
 ) -> dict[str, Any] | None:
-    if not result.text.strip():
-        return None
-    try:
-        return _insert(request, device_id, result, processing_ms, endpoint)
-    except sqlite3.Error as exc:
-        # The caller still gets its text; only the history entry is lost.
-        logger.error("could not store a transcription (%s)", type(exc).__name__)
-        return None
-
-
-def _insert(
-    request: Request, device_id: int, result: TranscriptionResult, processing_ms: int, endpoint: str
-) -> dict[str, Any] | None:
-    return request.app.state.db.insert_transcription(
-        device_id=device_id,
-        text=result.text,
-        detected_language=result.detected_language,
-        language_probability=result.language_probability,
-        task=result.task,
-        audio_duration_s=result.duration_s,
-        processing_ms=processing_ms,
-        model=result.model or request.app.state.config.model,
-        endpoint=endpoint,
-        client_user_agent=request.headers.get("user-agent"),
+    return await store_transcription(
+        request.app,
+        device_id,
+        result,
+        processing_ms,
+        endpoint,
+        cleanup,
+        raw_text,
+        request.headers.get("user-agent"),
     )
 
 
-def _response_headers(result: TranscriptionResult, row: dict[str, Any] | None) -> dict[str, str]:
+def _response_headers(
+    result: TranscriptionResult, row: dict[str, Any] | None, cleanup: CleanupOutcome | None = None
+) -> dict[str, str]:
     headers = {
         "X-Whub-Detected-Language": result.detected_language or "",
         "X-Whub-Task": result.task,
     }
     if row is not None:
         headers["X-Whub-Transcription-Id"] = str(row["id"])
+    if cleanup is not None and cleanup.status != CLEANUP_OFF:
+        headers["X-Whub-Cleanup"] = cleanup.status
+    if cleanup is not None and cleanup.warning:
+        headers["X-Whub-Warning"] = cleanup.warning
     return headers
 
 
 def _audio_response(
-    result: TranscriptionResult, response_format: str, row: dict[str, Any] | None, endpoint: str = ""
+    result: TranscriptionResult,
+    response_format: str,
+    row: dict[str, Any] | None,
+    endpoint: str = "",
+    cleanup: CleanupOutcome | None = None,
+    raw_text: str | None = None,
 ) -> Response:
-    headers = _response_headers(result, row)
+    headers = _response_headers(result, row, cleanup)
     if response_format == "json":
-        return JSONResponse({"text": result.text}, headers=headers)
+        # OpenAI clients read ``text`` and ignore the rest. The extra keys serve clients
+        # such as Apple Shortcuts, which cannot read response headers: the note id for
+        # follow-up edits and the transcript as decoded, before cleanup.
+        body: dict[str, Any] = {
+            "text": result.text,
+            "id": row["id"] if row is not None else None,
+            "raw_text": raw_text if raw_text is not None else result.text,
+            "cleanup": cleanup.status if cleanup is not None else CLEANUP_OFF,
+        }
+        if cleanup is not None and cleanup.warning:
+            body["warnings"] = [WARNING_MESSAGES.get(cleanup.warning, cleanup.warning)]
+        return JSONResponse(body, headers=headers)
     if response_format == "text":
         return Response(result.text, media_type="text/plain; charset=utf-8", headers=headers)
     if response_format == "verbose_json":
@@ -591,16 +867,23 @@ def create_app(
                     continue
                 try:
                     active = app.state.engine
-                    idle_for = getattr(active, "idle_seconds", 0.0)
-                    busy = bool(getattr(active, "busy", False))
-                    if idle_for >= timeout and active.models_loaded and not busy:
-                        await asyncio.to_thread(active.unload)
+                    unload_if_idle = getattr(active, "unload_if_idle", None)
+                    if callable(unload_if_idle):
+                        # The engine decides and unloads under its in-flight lock, so a
+                        # request that starts at the same moment cannot be caught mid-decode.
+                        await asyncio.to_thread(unload_if_idle, timeout)
+                    else:
+                        idle_for = getattr(active, "idle_seconds", 0.0)
+                        busy = bool(getattr(active, "busy", False))
+                        if idle_for >= timeout and active.models_loaded and not busy:
+                            await asyncio.to_thread(active.unload)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
                     logger.exception("idle unload failed")
 
         idle_task = asyncio.create_task(idle_loop())
+        app.state.jobs.start()
         logger.info(
             "whisper-hub %s ready: model=%s translate_model=%s english_engine=%s "
             "parakeet_model=%s non_english=%s device=%s data=%s",
@@ -616,6 +899,7 @@ def create_app(
         try:
             yield
         finally:
+            await app.state.jobs.stop()
             if idle_task is not None:
                 idle_task.cancel()
                 try:
@@ -644,10 +928,14 @@ def create_app(
     app.state.setup_token = setup_token
     app.state.legacy_migrated = legacy_migrated
     app.state.limiter = InferenceLimiter(config.max_concurrency)
+    app.state.cleaner = TextCleaner(config)
+    app.state.stats_cache = {"at": 0.0, "value": None}
     app.state.device_seen = {}
     app.state.login_limiter = LoginLimiter()
     app.state.login_lock = asyncio.Lock()
     app.state.web_device_id = web_device["id"]
+    app.state.forwarder = Forwarder(db)
+    app.state.jobs = JobManager(app)
 
     app.add_middleware(
         RotatingSessionMiddleware,
@@ -736,6 +1024,28 @@ def create_app(
 
     # ------------------------------------------------------------ public endpoints
 
+    @app.get("/readyz")
+    async def readyz(request: Request) -> JSONResponse:
+        """Readiness for Docker and proxies: 503 until a model is loaded and setup is done.
+
+        ``/healthz`` stays a liveness probe that always answers 200; this one reports
+        whether the hub can actually transcribe, so an unfinished wizard or a failed
+        model load shows up as unhealthy instead of silently passing.
+        """
+        active = request.app.state.engine
+        setup_required = bool(request.app.state.setup_required)
+        loaded = bool(active.models_loaded)
+        ready = loaded and not setup_required
+        return JSONResponse(
+            {
+                "ready": ready,
+                "setup_required": setup_required,
+                "models_loaded": loaded,
+                "state": request.app.state.manager.status()["state"],
+            },
+            status_code=200 if ready else 503,
+        )
+
     @app.get("/healthz")
     async def healthz(request: Request) -> dict[str, Any]:
         current = request.app.state.config
@@ -790,6 +1100,7 @@ def create_app(
 
     async def _audio_endpoint(request: Request, device: dict[str, Any], endpoint: str) -> Response:
         data, fields = await _read_audio_form(request)
+        options = parse_request_options(fields, request.query_params)
         requested = fields.get("response_format") or request.query_params.get("response_format")
         if not requested:
             # Apple Shortcuts shows the raw body in notifications/clipboard, so plain text is
@@ -804,6 +1115,8 @@ def create_app(
                 f"Use one of: {', '.join(sorted(RESPONSE_FORMATS))}.",
                 code="invalid_response_format",
             )
+        if (fields.get("stream") or "").strip().lower() in {"1", "true", "yes", "on"}:
+            return _stream_response(request, device, endpoint, data, fields, options)
         result, processing_ms = await _transcribe(
             request,
             data,
@@ -812,9 +1125,102 @@ def create_app(
             # Only plain text/JSON responses can drop timestamp tokens; subtitles and
             # verbose_json need segment times.
             without_timestamps=response_format in {"text", "json"},
+            vocabulary=_device_vocabulary(request, device),
         )
-        row = _store(request, device["id"], result, processing_ms, endpoint)
-        return _audio_response(result, response_format, row, endpoint)
+        row, cleanup, original = await finish_transcript(
+            request.app,
+            device["id"],
+            result,
+            processing_ms,
+            endpoint,
+            request.headers.get("user-agent"),
+            options,
+        )
+        return _audio_response(result, response_format, row, endpoint, cleanup, original)
+
+    def _stream_response(
+        request: Request,
+        device: dict[str, Any],
+        endpoint: str,
+        data: bytes,
+        fields: dict[str, str],
+        options: RequestOptions | None = None,
+    ) -> StreamingResponse:
+        """OpenAI-style ``stream=true``: segment text as server-sent events while decoding.
+
+        Emits ``transcript.text.delta`` events as Whisper finishes each segment and one
+        ``transcript.text.done`` event with the final (cleaned, when cleanup is on) text.
+        """
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[str] = asyncio.Queue()
+        stopped = threading.Event()
+
+        def on_segment(segment: dict[str, Any]) -> None:
+            if stopped.is_set():
+                raise TranscriptionCancelled()
+            text = str(segment.get("text") or "")
+            if text:
+                loop.call_soon_threadsafe(queue.put_nowait, text)
+
+        task = asyncio.ensure_future(
+            _transcribe(
+                request,
+                data,
+                prompt=fields.get("prompt"),
+                language=_normalize_language(fields.get("language")),
+                without_timestamps=True,
+                vocabulary=_device_vocabulary(request, device),
+                on_segment=on_segment,
+            )
+        )
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+
+        def sse(payload: dict[str, Any]) -> str:
+            return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+
+        async def events():
+            first = True
+            try:
+                while True:
+                    getter = asyncio.ensure_future(queue.get())
+                    done, _ = await asyncio.wait({getter, task}, return_when=asyncio.FIRST_COMPLETED)
+                    if getter not in done:
+                        getter.cancel()
+                        break
+                    text = getter.result()
+                    yield sse({"type": "transcript.text.delta", "delta": text.lstrip() if first else text})
+                    first = False
+                while not queue.empty():
+                    text = queue.get_nowait()
+                    yield sse({"type": "transcript.text.delta", "delta": text.lstrip() if first else text})
+                    first = False
+                try:
+                    result, processing_ms = task.result()
+                except ApiError as exc:
+                    yield sse({"type": "error", **exc.body()})
+                    return
+                row, cleanup, original = await finish_transcript(
+                    request.app, device["id"], result, processing_ms, endpoint,
+                    request.headers.get("user-agent"), options,
+                )
+                done_event: dict[str, Any] = {"type": "transcript.text.done", "text": result.text}
+                if row is not None:
+                    done_event["whub_transcription_id"] = row["id"]
+                if cleanup.status != CLEANUP_OFF:
+                    done_event["whub_cleanup"] = cleanup.status
+                    done_event["whub_raw_text"] = original
+                done_event["whub_detected_language"] = result.detected_language
+                if cleanup.warning:
+                    done_event["whub_warnings"] = [WARNING_MESSAGES.get(cleanup.warning, cleanup.warning)]
+                yield sse(done_event)
+            finally:
+                stopped.set()
+
+        return StreamingResponse(
+            events(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/v1/audio/transcriptions")
     async def transcriptions(request: Request, device: dict[str, Any] = Depends(require_device)) -> Response:
@@ -1082,7 +1488,8 @@ def create_app(
         payload = await _json_body(request)
         name = _clean_name(payload["name"]) if "name" in payload else None
         kind = _clean_kind(payload["kind"]) if "kind" in payload else None
-        updated = db_.rename_device(device_id, name=name, kind=kind)
+        vocabulary = _clean_vocabulary(payload["vocabulary"]) if "vocabulary" in payload else None
+        updated = db_.rename_device(device_id, name=name, kind=kind, vocabulary=vocabulary)
         assert updated is not None
         return {"device": _device_payload(updated)}
 
@@ -1110,6 +1517,40 @@ def create_app(
         delete_history = request.query_params.get("delete_history", "false").lower() in {"1", "true", "yes"}
         db_.delete_device(device_id, delete_history=delete_history)
         return {"ok": True, "delete_history": delete_history}
+
+    @admin.get("/devices/{device_id}/pairing")
+    async def admin_device_pairing(request: Request, device_id: int) -> dict[str, Any]:
+        """Whether the device's latest pairing code is still open, claimed or expired.
+
+        Lets the pairing dialog tell "waiting for the device" from "linked" without
+        guessing from the device status.
+        """
+        db_ = request.app.state.db
+        device = db_.get_device(device_id)
+        if device is None or device["deleted"]:
+            raise ApiError(404, "Device not found.", code="not_found")
+        return {"pairing": db_.latest_pairing(device_id)}
+
+    @admin.post("/devices/{device_id}/rotate")
+    async def admin_rotate_device_key(request: Request, device_id: int) -> dict[str, Any]:
+        """Issue a fresh key in one step; the old key stops working immediately.
+
+        The new key is returned once and never stored in clear text, so the dashboard
+        has to show it right away.
+        """
+        db_ = request.app.state.db
+        device = db_.get_device(device_id)
+        if device is None or device["deleted"]:
+            raise ApiError(404, "Device not found.", code="not_found")
+        if device["builtin"]:
+            raise ApiError(400, "The built-in web dashboard device has no key.", code="builtin_device")
+        key = generate_device_key()
+        db_.set_device_key(device_id, hash_device_key(key), display_prefix(key))
+        # An outstanding pairing link must not be able to replace the key just rotated in.
+        db_.delete_pairing_codes(device_id)
+        updated = db_.get_device(device_id)
+        assert updated is not None
+        return {"device": _device_payload(updated), "api_key": key}
 
     @admin.post("/devices/{device_id}/pair")
     async def admin_pair_device(request: Request, device_id: int) -> dict[str, Any]:
@@ -1140,7 +1581,12 @@ def create_app(
             raise ApiError(400, "limit must be an integer.", code="invalid_limit") from None
         limit = max(1, min(limit, 200))
         items, has_more = request.app.state.db.list_transcriptions(
-            device_id=device_id, q=params.get("q"), before=before, limit=limit
+            device_id=device_id,
+            q=params.get("q"),
+            before=before,
+            limit=limit,
+            starred=_flag(params.get("starred")),
+            tag=(params.get("tag") or "").strip() or None,
         )
         next_cursor = None
         if has_more and items:
@@ -1163,7 +1609,7 @@ def create_app(
     @admin.get("/stats")
     async def admin_stats(request: Request) -> dict[str, Any]:
         db_ = request.app.state.db
-        stats = db_.stats()
+        stats, devices = await _cached_stats(request)
         per_device = [
             {
                 "id": device["id"],
@@ -1171,9 +1617,10 @@ def create_app(
                 "kind": device["kind"],
                 "status": device["status"],
                 "transcriptions": device["transcription_count"],
+                "audio_seconds": round(float(device.get("audio_seconds") or 0), 1),
                 "last_transcription_at": device["last_transcription_at"],
             }
-            for device in db_.list_devices()
+            for device in devices
         ]
         current = request.app.state.config
         active = request.app.state.engine
@@ -1200,6 +1647,29 @@ def create_app(
             "version": __version__,
         }
 
+    @admin.post("/cleanup/test")
+    async def admin_cleanup_test(request: Request) -> dict[str, Any]:
+        """Run one sample through the cleanup endpoint (the settings page test button).
+
+        Unsaved form values are accepted so a configuration can be tried before saving,
+        and the test runs even while cleanup is switched off.
+        """
+        payload = await _json_body(request)
+        text = payload.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ApiError(400, "Provide some text to clean up.", code="invalid_text")
+        if len(text) > 5000:
+            raise ApiError(400, "Test text must be 5000 characters or fewer.", code="invalid_text")
+        store: SettingsStore = request.app.state.settings
+        try:
+            overrides = store.cleanup_overrides(payload)
+            test_config = replace(request.app.state.config, cleanup_enabled=True, **overrides)
+        except SettingsError as exc:
+            raise ApiError(400, str(exc), code="invalid_setting") from None
+        cleaner = TextCleaner(test_config)
+        outcome = await cleaner.clean(text)
+        return {"text": outcome.text, **outcome.as_dict(), "endpoint": cleaner.endpoint}
+
     @admin.post("/web-transcribe")
     async def admin_web_transcribe(request: Request) -> dict[str, Any]:
         async with _admission(request):
@@ -1212,11 +1682,21 @@ def create_app(
             data,
             prompt=fields.get("prompt"),
             language=_normalize_language(fields.get("language")),
+            vocabulary=(request.app.state.config.default_vocabulary or "").strip() or None,
         )
-        row = _store(request, request.app.state.web_device_id, result, processing_ms, "web")
+        row, cleanup, raw_text = await finish_transcript(
+            request.app,
+            request.app.state.web_device_id,
+            result,
+            processing_ms,
+            "web",
+            request.headers.get("user-agent"),
+        )
         return {
             "transcription": row,
             "text": result.text,
+            "raw_text": raw_text,
+            "cleanup": cleanup.as_dict(),
             "detected_language": result.detected_language,
             "language_probability": result.language_probability,
             "task": result.task,
@@ -1290,6 +1770,7 @@ def create_app(
                 translate_beam_size=new_config.translate_beam_size,
                 lang_confidence=new_config.lang_confidence,
                 honor_client_language=new_config.honor_client_language,
+                max_audio_seconds=new_config.max_audio_seconds,
             )
         if new_config.max_concurrency != old.max_concurrency:
             await request.app.state.limiter.resize(new_config.max_concurrency)
@@ -1366,13 +1847,14 @@ def create_app(
     @admin.get("/export")
     async def admin_export(request: Request) -> Response:
         fmt = (request.query_params.get("format") or "json").strip().lower()
-        if fmt not in ("json", "csv"):
-            raise ApiError(400, "Export format must be json or csv.", code="invalid_format")
+        if fmt not in ("json", "csv", "md"):
+            raise ApiError(400, "Export format must be json, csv or md.", code="invalid_format")
         db_ = request.app.state.db
-        fields = ["created_at", "device", "detected_language", "task", "text"]
+        filters = _history_filters(request)
+        fields = ["created_at", "device", "detected_language", "task", "text", "title", "starred", "tags"]
 
         def pages() -> Iterator[list[dict[str, Any]]]:
-            for page in db_.iter_transcriptions():
+            for page in db_.iter_transcriptions(**filters):
                 yield [
                     {
                         "created_at": item["created_at"],
@@ -1380,9 +1862,19 @@ def create_app(
                         "detected_language": item["detected_language"],
                         "task": item["task"],
                         "text": item["text"],
+                        "title": item.get("title"),
+                        "starred": bool(item.get("starred")),
+                        "tags": ", ".join(item.get("tags") or []) if fmt == "csv" else item.get("tags") or [],
                     }
                     for item in page
                 ]
+
+        if fmt == "md":
+            return StreamingResponse(
+                notes.markdown_chunks(db_.iter_transcriptions(**filters), "Whisper Hub notes"),
+                media_type="text/markdown; charset=utf-8",
+                headers={"Content-Disposition": 'attachment; filename="whisper-hub-notes.md"'},
+            )
 
         def csv_chunks() -> Iterator[str]:
             buffer = io.StringIO()
@@ -1456,6 +1948,10 @@ def create_app(
         return guides_for_setup(_base_url(request), current.model, current.https_url)
 
     app.include_router(admin)
+    jobs_module.register(app)
+    notes.register(app)
+    forwarding.register(app)
+    live.register(app)
 
     # ---------------------------------------------------------------- dashboard SPA
 
@@ -1483,6 +1979,7 @@ def create_app(
     async def favicon() -> FileResponse:
         return FileResponse(STATIC_DIR / "favicon.svg", media_type="image/svg+xml")
 
+    webapp.register(app, STATIC_DIR, ASSET_VERSIONS)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     return app
 
@@ -1500,4 +1997,8 @@ def run(config: Config | None = None) -> None:
         port=config.port,
         log_level="info",
         access_log=False,
+        # Client addresses come from X-Forwarded-For only for these peers; without this
+        # every login behind a proxy on another host shares one rate-limit bucket.
+        proxy_headers=True,
+        forwarded_allow_ips=config.trusted_proxies,
     )

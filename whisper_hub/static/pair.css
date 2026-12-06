@@ -463,3 +463,13 @@ details.details .steps {
     transition-duration: 0.01ms !important;
   }
 }
+
+.live-app {
+  margin-top: 18px;
+}
+
+.live-app .btn {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}

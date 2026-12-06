@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f6f6f9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0c0c10" media="(prefers-color-scheme: dark)">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Whisper Live">
+<meta name="robots" content="noindex">
+<title>Whisper Live</title>
+<link rel="manifest" href="/app/manifest.webmanifest">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<link rel="stylesheet" href="/static/live/live.css?v=__LIVE_CSS__">
+<script src="/static/live/live.js?v=__LIVE_JS__" defer></script>
+</head>
+<body>
+<div class="app" id="app">
+  <header class="bar">
+    <div class="brand">
+      <img src="/favicon.svg" alt="" width="26" height="26">
+      <div>
+        <div class="brand-name">Whisper Live</div>
+        <div class="brand-sub" id="device-label"></div>
+      </div>
+    </div>
+    <span class="hub-dot" id="hub-dot" title="Hub status" aria-label="Hub status"></span>
+    <button class="icon-btn" type="button" id="open-settings" aria-label="Settings" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
+    </button>
+  </header>
+
+  <!-- First run: connect this device with its key or a pairing link. -->
+  <section class="setup" id="setup" hidden>
+    <h1>Connect this device</h1>
+    <p class="muted">Paste this device’s API key (<code>whk_…</code>) or a pairing link from the dashboard’s
+      <b>Devices</b> page. It is kept on this device only.</p>
+    <form id="setup-form" autocomplete="off">
+      <label for="setup-input">API key or pairing link</label>
+      <input id="setup-input" type="text" inputmode="url" autocapitalize="none" spellcheck="false"
+        placeholder="whk_… or https://…/pair/…" required>
+      <button class="btn primary" type="submit" id="setup-submit">Connect</button>
+      <p class="form-error" id="setup-error" role="alert" hidden></p>
+    </form>
+    <p class="note" id="setup-ios-note" hidden>On iPhone and iPad, connect inside the app you added to the Home
+      Screen: it keeps its own storage, separate from Safari.</p>
+  </section>
+
+  <!-- The recorder. -->
+  <main class="main" id="main" hidden>
+    <div class="insecure" id="insecure" hidden>
+      This page is not on HTTPS, so the browser will not allow the microphone. Open it at your hub’s
+      <code>https://</code> address.
+    </div>
+    <div class="transcript" id="transcript" aria-live="polite">
+      <p class="placeholder" id="placeholder">Tap the button and start talking.<br>Text appears as you speak.</p>
+      <p class="text" id="text"><span id="committed"></span> <span class="partial" id="partial"></span></p>
+    </div>
+    <div class="result-actions" id="result-actions" hidden>
+      <button class="btn" type="button" id="copy-btn">Copy</button>
+      <button class="btn" type="button" id="share-btn" hidden>Share</button>
+      <button class="btn quiet" type="button" id="original-btn" hidden>Original</button>
+    </div>
+    <p class="status" id="status" role="status"></p>
+
+    <div class="controls">
+      <div class="modes" role="radiogroup" aria-label="Cleanup mode" id="modes">
+        <button type="button" role="radio" data-mode="default" aria-checked="true">Default</button>
+        <button type="button" role="radio" data-mode="prompt" aria-checked="false">Prompt</button>
+        <button type="button" role="radio" data-mode="raw" aria-checked="false">Raw</button>
+      </div>
+      <button class="record" type="button" id="record" aria-label="Start recording">
+        <span class="ring" id="ring"></span>
+        <svg class="icon-mic" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+        <svg class="icon-stop" viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="6.5" width="11" height="11" rx="2.5"/></svg>
+        <span class="spinner" aria-hidden="true"></span>
+      </button>
+      <div class="timer" id="timer">00:00</div>
+      <div class="key-hint" aria-hidden="true"><kbd>Space</kbd> starts and stops</div>
+    </div>
+
+    <details class="recent" id="recent" hidden>
+      <summary>Recent</summary>
+      <ul id="recent-list"></ul>
+      <button class="btn quiet small" type="button" id="recent-clear">Clear</button>
+    </details>
+  </main>
+
+  <dialog class="sheet" id="settings">
+    <form method="dialog" class="sheet-body">
+      <h2>Settings</h2>
+      <label class="toggle"><input type="checkbox" id="opt-autostart"> <span>Start recording when the app opens
+        <small>Browsers sometimes still ask for a tap.</small></span></label>
+      <label class="toggle"><input type="checkbox" id="opt-autocopy"> <span>Copy the text when I stop</span></label>
+      <label class="toggle"><input type="checkbox" id="opt-wakelock"> <span>Keep the screen on while recording</span></label>
+      <label class="toggle"><input type="checkbox" id="opt-save"> <span>Save to the hub’s history
+        <small>Off: the text is only shown here (<code>save=false</code>).</small></span></label>
+      <label for="opt-profile">Prompt mode uses the cleanup profile</label>
+      <input id="opt-profile" type="text" autocapitalize="none" spellcheck="false" placeholder="prompt">
+      <p class="muted small" id="settings-device"></p>
+      <div class="sheet-actions">
+        <button class="btn danger" type="button" id="forget">Disconnect this device</button>
+        <button class="btn primary" value="close">Done</button>
+      </div>
+    </form>
+  </dialog>
+</div>
+</body>
+</html>

@@ -49,6 +49,8 @@ class FakeEngine:
         self.idle_seconds = 0.0
         self.unloaded = False
         self.loaded = False
+        self.audio_calls: list[dict[str, Any]] = []
+        self.audio_handler: Any = None
 
     def push(self, result: Any) -> None:
         self.queue.append(result)
@@ -60,6 +62,8 @@ class FakeEngine:
         prompt: str | None = None,
         language: str | None = None,
         without_timestamps: bool = False,
+        vocabulary: str | None = None,
+        on_segment: Any = None,
     ) -> TranscriptionResult:
         self.calls.append(
             {
@@ -67,8 +71,16 @@ class FakeEngine:
                 "prompt": prompt,
                 "language": language,
                 "without_timestamps": without_timestamps,
+                "vocabulary": vocabulary,
             }
         )
+        result = self._next(data, prompt, language)
+        if on_segment is not None:
+            for segment in result.segments:
+                on_segment(segment)
+        return result
+
+    def _next(self, data: Any, prompt: str | None, language: str | None) -> TranscriptionResult:
         if self.queue:
             item = self.queue.popleft()
             if isinstance(item, BaseException):
@@ -77,6 +89,24 @@ class FakeEngine:
                 item = item(data, prompt, language)
             return copy.deepcopy(item)
         return copy.deepcopy(self.default)
+
+    def transcribe_audio(
+        self,
+        audio: Any,
+        *,
+        prompt: str | None = None,
+        language: str | None = None,
+        without_timestamps: bool = True,
+        vocabulary: str | None = None,
+        beam_size: int | None = None,
+        on_segment: Any = None,
+    ) -> TranscriptionResult:
+        self.audio_calls.append(
+            {"samples": len(audio), "prompt": prompt, "beam_size": beam_size, "vocabulary": vocabulary}
+        )
+        if self.audio_handler is not None:
+            return self.audio_handler(audio, prompt, beam_size)
+        return self._next(audio, prompt, language)
 
     def unload(self) -> bool:
         self.unloaded = True

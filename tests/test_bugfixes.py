@@ -273,7 +273,8 @@ def test_streamed_export_matches_one_shot_export_across_pages(admin: TestClient,
     db.iter_transcriptions = functools.partial(type(db).iter_transcriptions, db, page_size=2)
     expected = [
         {"created_at": i["created_at"], "device": i["device_name"] or "Deleted device",
-         "detected_language": i["detected_language"], "task": i["task"], "text": i["text"]}
+         "detected_language": i["detected_language"], "task": i["task"], "text": i["text"],
+         "title": i["title"], "starred": i["starred"], "tags": i["tags"]}
         for i in db.all_transcriptions()
     ]
     body = admin.get("/api/admin/export?format=json").text

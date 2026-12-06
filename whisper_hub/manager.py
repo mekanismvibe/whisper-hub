@@ -158,6 +158,13 @@ class EngineManager:
             engine.load()
         except Exception as exc:
             logger.exception("model swap failed")
+            if engine is not None:
+                # A half-loaded engine (main model in, translator or Parakeet failed) would
+                # otherwise keep its weights in memory for the life of the process.
+                try:
+                    engine.unload()
+                except Exception:
+                    logger.exception("releasing the failed engine failed")
             with self._lock:
                 self._status = {
                     "state": ERROR,

@@ -14,6 +14,26 @@
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
 
+  <div id="boot-view" class="boot-view" role="status" aria-live="polite">
+    <div class="boot-card">
+      <div class="brand brand-large">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor"
+               stroke-width="2" stroke-linecap="round"><path d="M3 12h2M7 8v8M11 4v16M15 7v10M19 10v4M21 12h0"/></svg>
+        </span>
+        <span>Whisper Hub</span>
+      </div>
+      <div class="boot-line" id="boot-line">
+        <span class="spinner" id="boot-spinner" aria-hidden="true"></span>
+        <span id="boot-text">Loading the dashboard…</span>
+      </div>
+      <noscript><p class="form-error">Whisper Hub needs JavaScript to run the dashboard.</p></noscript>
+      <div class="boot-actions" id="boot-actions" hidden>
+        <button class="btn btn-primary" type="button" id="boot-retry">Retry</button>
+      </div>
+    </div>
+  </div>
+
   <div id="login-view" class="login-view" hidden>
     <main class="login-card">
       <div class="brand brand-large">
@@ -75,11 +95,12 @@
           <a href="#/settings" data-tab="settings">Settings</a>
         </nav>
         <div class="topbar-actions">
-          <button class="model-chip" type="button" id="model-status" title="Model status">
+          <button class="model-chip" type="button" id="model-status" title="Model status" aria-label="Model status">
             <span class="model-dot" aria-hidden="true"></span>
             <span class="model-status-text">—</span>
+            <span class="model-status-short" aria-hidden="true">—</span>
           </button>
-          <button class="btn btn-primary record-trigger" type="button" id="record-button">
+          <button class="btn btn-primary record-trigger" type="button" id="record-button" aria-label="Record">
             <span class="icon" data-icon="mic"></span><span class="record-label">Record</span>
           </button>
           <button class="icon-btn" type="button" id="theme-button" aria-label="Switch theme"
@@ -128,6 +149,19 @@
         </div>
         <div class="device-grid" id="device-grid"></div>
 
+        <div class="panel jobs-panel" id="jobs-panel" hidden>
+          <div class="panel-head">
+            <div>
+              <h2>Background jobs</h2>
+              <p class="muted" id="jobs-summary"></p>
+            </div>
+            <button class="btn btn-secondary btn-sm" type="button" id="jobs-upload">
+              <span class="icon" data-icon="upload"></span> Upload a file
+            </button>
+          </div>
+          <div class="job-list" id="job-list"></div>
+        </div>
+
         <div class="panel recent-panel">
           <div class="panel-head">
             <div>
@@ -160,12 +194,31 @@
                 <span class="icon" data-icon="x"></span>
               </button>
             </label>
-            <label class="select-wrap">
-              <span class="icon" data-icon="devices"></span>
-              <select id="history-device" aria-label="Filter by device"></select>
-            </label>
+            <div class="history-filters">
+              <label class="select-wrap">
+                <span class="icon" data-icon="devices"></span>
+                <select id="history-device" aria-label="Filter by device"></select>
+              </label>
+              <label class="select-wrap" id="history-tag-wrap" hidden>
+                <span class="icon" data-icon="tag"></span>
+                <select id="history-tag" aria-label="Filter by tag"></select>
+              </label>
+              <button class="filter-toggle" type="button" id="history-starred" aria-pressed="false">
+                <span class="icon" data-icon="star"></span><span>Starred</span>
+              </button>
+              <details class="menu" id="history-export">
+                <summary class="filter-toggle" aria-label="Export these notes">
+                  <span class="icon" data-icon="download"></span><span>Export</span>
+                </summary>
+                <div class="menu-list" role="menu">
+                  <a role="menuitem" data-export="md" href="#" download>Markdown (.md)</a>
+                  <a role="menuitem" data-export="json" href="#" download>JSON</a>
+                  <a role="menuitem" data-export="csv" href="#" download>CSV</a>
+                </div>
+              </details>
+            </div>
           </div>
-          <p class="history-meta muted" id="history-meta"></p>
+          <p class="history-meta muted" id="history-meta" role="status" aria-live="polite"></p>
           <div class="history-list" id="history-list"></div>
           <div class="load-more-wrap">
             <button class="btn btn-secondary" type="button" id="load-more" hidden>Load more</button>
@@ -259,6 +312,10 @@
           </div>
         </div>
         <div class="section-head"><h2>Client guides</h2></div>
+        <div class="callout live-app-callout">
+          <strong>Whisper Live — installable web app for any device</strong>
+          <span>Open <a href="/app/" target="_blank" rel="noopener"><code>/app/</code></a> on a phone or computer, add it to the Home Screen or install it, and paste the device’s API key or a pairing link. Text appears as you speak, and the result is copied and saved. It needs the hub’s HTTPS address with a certificate the device trusts (a public one, or your own CA installed on the device). Each guide below lists it under “Or use another app”.</span>
+        </div>
         <div class="guide-list" id="guide-list"></div>
       </section>
       <section class="view" id="view-settings" data-view="settings" hidden>
@@ -273,29 +330,69 @@
           </div>
         </div>
 
-        <div class="settings-grid">
-          <form class="panel settings-panel" id="settings-form">
-            <div class="panel-head">
-              <h2>Model & inference</h2>
+        <form class="settings-form" id="settings-form">
+          <div class="settings-grid">
+            <div class="panel settings-panel">
+              <div class="panel-head">
+                <h2>Model & inference</h2>
+              </div>
+              <div id="settings-fields"></div>
+              <p class="form-error" id="settings-error" role="alert" hidden></p>
+              <div class="settings-save-row">
+                <button class="btn btn-primary" type="submit" id="settings-save">Save settings</button>
+                <span class="muted" id="settings-save-note" role="status"></span>
+              </div>
             </div>
-            <div id="settings-fields"></div>
-            <div class="settings-save-row">
-              <button class="btn btn-primary" type="submit" id="settings-save">Save settings</button>
-              <span class="muted" id="settings-save-note"></span>
-            </div>
-          </form>
 
-          <div class="panel settings-panel">
-            <div class="panel-head">
-              <h2>Model status</h2>
-            </div>
-            <div class="model-status-card" id="model-status-card">
-              <div class="model-status-line"><span class="status-led" id="status-led"></span><strong id="status-title">—</strong></div>
-              <p class="muted" id="status-message"></p>
-              <div class="progress" id="status-progress-wrap" hidden><div class="progress-bar" id="status-progress"></div></div>
-              <dl class="detail-meta compact" id="status-meta"></dl>
+            <div class="panel settings-panel">
+              <div class="panel-head">
+                <h2>Model status</h2>
+              </div>
+              <div class="model-status-card" id="model-status-card">
+                <div class="model-status-line"><span class="status-led" id="status-led"></span><strong id="status-title">—</strong></div>
+                <p class="muted" id="status-message"></p>
+                <div class="progress" id="status-progress-wrap" hidden><div class="progress-bar" id="status-progress"></div></div>
+                <dl class="detail-meta compact" id="status-meta"></dl>
+              </div>
             </div>
           </div>
+
+          <div class="panel settings-panel cleanup-panel" id="cleanup-panel" aria-labelledby="cleanup-title">
+            <div class="panel-head">
+              <div>
+                <p class="eyebrow">Optional</p>
+                <h2 id="cleanup-title">Text cleanup</h2>
+              </div>
+              <span class="model-badge" id="cleanup-badge">Off</span>
+            </div>
+            <p class="muted cleanup-intro">Off by default. When enabled, every transcript is sent to a language model you choose
+              (a local server or an API provider) to remove filler words and fix punctuation. The original text is always
+              kept and can be shown next to the cleaned one. If the model is unreachable, the original transcript is used.
+              Transcript text leaves this server only when you turn this on.</p>
+            <div id="cleanup-fields"></div>
+            <p class="form-error" id="cleanup-error" role="alert" hidden></p>
+            <div class="settings-save-row">
+              <button class="btn btn-primary" type="submit" id="cleanup-save">Save settings</button>
+              <span class="muted" id="cleanup-save-note" role="status"></span>
+            </div>
+          </div>
+        </form>
+
+        <div class="panel settings-panel forwarding-panel" id="forwarding-panel" aria-labelledby="forwarding-title">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Optional</p>
+              <h2 id="forwarding-title">Forwarding</h2>
+            </div>
+            <button class="btn btn-secondary btn-sm" type="button" id="add-destination">
+              <span class="icon" data-icon="plus"></span> Add destination
+            </button>
+          </div>
+          <p class="muted cleanup-intro">Send each finished transcript somewhere else as it arrives: a webhook (n8n, Home Assistant,
+            Zapier, your own script), an ntfy push notification, or a markdown file in a folder on this server such as an
+            Obsidian vault. Each destination can take every device or only the ones you pick. Delivery runs in the background
+            and never slows down dictation.</p>
+          <div class="destination-list" id="destination-list"></div>
         </div>
 
         <div class="settings-grid">
@@ -329,6 +426,7 @@
             <div class="panel-head"><h2>Data</h2></div>
             <p class="muted">History is text only. Audio is never written to disk.</p>
             <div class="data-actions">
+              <a class="btn btn-secondary" href="/api/admin/export?format=md" download>Export Markdown</a>
               <a class="btn btn-secondary" href="/api/admin/export?format=json" download>Export JSON</a>
               <a class="btn btn-secondary" href="/api/admin/export?format=csv" download>Export CSV</a>
             </div>
@@ -351,7 +449,7 @@
   </div>
 
   <div class="overlay" id="entry-overlay" hidden>
-    <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="entry-title">
+    <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="entry-title" tabindex="-1">
       <header class="drawer-head">
         <div>
           <p class="eyebrow">Transcription</p>
@@ -366,7 +464,7 @@
   </div>
 
   <div class="overlay" id="modal-root" hidden>
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" id="modal-card">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" id="modal-card" tabindex="-1">
       <header class="modal-head">
         <h2 id="modal-title">Dialog</h2>
         <button class="icon-btn" type="button" data-close="modal-root" aria-label="Close">

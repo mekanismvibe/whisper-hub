@@ -42,7 +42,21 @@
     history: SVG('<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/>'),
     inbox: SVG('<path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5h13l3.5 7v5a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-5Z"/>'),
     wifi: SVG('<path d="M5 12.5a10 10 0 0 1 14 0"/><path d="M8.5 16a5 5 0 0 1 7 0"/><path d="M12 19.5h.01"/>'),
+    waveform: SVG('<path d="M3 12h2M7 8v8M11 4v16M15 7v10M19 10v4M21 12h0"/>'),
+    text: SVG('<path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/>'),
+    gauge: SVG('<path d="m12 14 4-4"/><path d="M3.3 17a10 10 0 1 1 17.4 0"/>'),
+    book: SVG('<path d="M4 19.5V5a2 2 0 0 1 2-2h13v16H6a2 2 0 0 0-2 2Z"/><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H19"/>'),
     headphones: SVG('<path d="M3 14v-2a9 9 0 0 1 18 0v2"/><rect x="2" y="14" width="5" height="7" rx="2"/><rect x="17" y="14" width="5" height="7" rx="2"/>'),
+    star: SVG('<path d="m12 2.8 2.8 5.8 6.3.9-4.6 4.4 1.1 6.3L12 17.2l-5.6 3 1.1-6.3L2.9 9.5l6.3-.9Z"/>'),
+    "star-filled": SVG('<path fill="currentColor" d="m12 2.8 2.8 5.8 6.3.9-4.6 4.4 1.1 6.3L12 17.2l-5.6 3 1.1-6.3L2.9 9.5l6.3-.9Z"/>'),
+    tag: SVG('<path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8Z"/><circle cx="7.5" cy="7.5" r="1.5"/>'),
+    download: SVG('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><path d="M12 15V3"/>'),
+    bolt: SVG('<path d="M13 2 4 14h7l-1 8 9-12h-7Z"/>'),
+    send: SVG('<path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/>'),
+    file: SVG('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/>'),
+    folder: SVG('<path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>'),
+    bell: SVG('<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.9 1.9 0 0 0 3.4 0"/>'),
+    link: SVG('<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>'),
   };
 
   function icon(name, extraClass = "") {
@@ -122,15 +136,23 @@
     setup: null,
     recent: [],
     recentFilter: "all",
-    history: { items: [], cursor: null, q: "", deviceId: "", loading: false, loaded: false, seq: 0, rendered: 0 },
+    history: { items: [], cursor: null, q: "", deviceId: "", tag: "", starred: false, loading: false, loaded: false, seq: 0, rendered: 0 },
+    tags: [],
+    jobs: [],
+    jobsTimer: null,
+    destinations: null,
     pair: null,
     record: null,
     refreshTimer: null,
     pairTimer: null,
+    pairClock: null,
     searchTimer: null,
     modalCleanup: null,
-    lastFocus: null,
+    overlays: [],
+    modalSticky: false,
+    clockSkew: 0,
     settings: null,
+    cleanupForm: null,
     modelStatus: null,
     modelTimer: null,
     wizard: null,
@@ -138,54 +160,102 @@
 
   /* ---------------------------------------------------------------- api / toast / copy */
 
-  async function api(path, { method = "GET", body, form } = {}) {
+  const API_TIMEOUT_MS = 15000;
+  const API_LONG_TIMEOUT_MS = 120000;
+
+  // `timeout` is in milliseconds; uploads and the cleanup test get the long default.
+  async function api(path, { method = "GET", body, form, timeout } = {}) {
     const options = { method, credentials: "same-origin", headers: { Accept: "application/json" } };
     if (form) options.body = form;
     else if (body !== undefined) {
       options.headers["Content-Type"] = "application/json";
       options.body = JSON.stringify(body);
     }
-    let response;
+    const limit = timeout || (form ? API_LONG_TIMEOUT_MS : API_TIMEOUT_MS);
+    const controller = new AbortController();
+    options.signal = controller.signal;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, limit);
     try {
-      response = await fetch(path, options);
-    } catch (error) {
-      throw new Error("Network error. Is the server still running?");
-    }
-    const type = response.headers.get("content-type") || "";
-    let payload = null;
-    if (type.includes("application/json")) {
-      payload = await response.json().catch(() => null);
-    } else {
-      payload = await response.text();
-    }
-    if (!response.ok) {
-      if (response.status === 401 && state.authenticated) {
-        showLogin("Your session expired. Sign in again.");
+      let response;
+      let payload = null;
+      try {
+        response = await fetch(path, options);
+        const type = response.headers.get("content-type") || "";
+        if (type.includes("application/json")) {
+          payload = await response.json().catch(() => null);
+        } else {
+          payload = await response.text();
+        }
+      } catch (error) {
+        const failure = new Error(
+          timedOut
+            ? `The server did not answer within ${Math.round(limit / 1000)} seconds. Check the connection and try again.`
+            : "Network error. Is the server still running?"
+        );
+        failure.timeout = timedOut;
+        failure.network = !timedOut;
+        throw failure;
       }
-      const message =
-        (payload && payload.error && payload.error.message) ||
-        (typeof payload === "string" && payload) ||
-        `Request failed (${response.status}).`;
-      const error = new Error(message);
-      error.status = response.status;
-      throw error;
+      const serverDate = Date.parse(response.headers.get("date") || "");
+      if (!Number.isNaN(serverDate)) state.clockSkew = serverDate - Date.now();
+      if (!response.ok) {
+        if (response.status === 401 && state.authenticated) {
+          showLogin("Your session expired. Sign in again.");
+        }
+        const message =
+          (payload && payload.error && payload.error.message) ||
+          (typeof payload === "string" && payload) ||
+          `Request failed (${response.status}).`;
+        const error = new Error(message);
+        error.status = response.status;
+        error.code = payload && payload.error && payload.error.code;
+        error.type = payload && payload.error && payload.error.type;
+        throw error;
+      }
+      return payload;
+    } finally {
+      clearTimeout(timer);
     }
-    return payload;
   }
+
+  // Server time, corrected for the browser clock being off (the Date header of the last response).
+  function serverNow() {
+    return Date.now() + state.clockSkew;
+  }
+
+  // Repeats of the same message extend the visible toast instead of stacking copies.
+  const activeToasts = new Map();
 
   function toast(message, tone = "success") {
     const region = $("#toast-region");
+    const key = `${tone}|${message}`;
+    const lifetime = tone === "error" ? 6000 : 2800;
+    const existing = activeToasts.get(key);
+    if (existing && existing.node.isConnected) {
+      clearTimeout(existing.timer);
+      existing.node.classList.remove("leaving");
+      existing.timer = setTimeout(existing.dismiss, lifetime);
+      return;
+    }
     const node = h(
       "div",
-      { class: `toast ${tone}`, role: "status" },
+      tone === "error" ? { class: "toast error", role: "alert" } : { class: `toast ${tone}`, role: "status" },
       icon(tone === "error" ? "alert" : "check"),
       h("span", { text: message })
     );
-    region.append(node);
-    setTimeout(() => {
+    const entry = { node, timer: null, dismiss: null };
+    entry.dismiss = () => {
+      activeToasts.delete(key);
       node.classList.add("leaving");
       setTimeout(() => node.remove(), 220);
-    }, 2800);
+    };
+    entry.timer = setTimeout(entry.dismiss, lifetime);
+    activeToasts.set(key, entry);
+    region.append(node);
   }
 
   async function copyText(text, message = "Copied") {
@@ -312,8 +382,24 @@
   }
 
   function formatMs(ms) {
-    if (ms === null || ms === undefined) return "—";
-    return ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${ms} ms`;
+    if (ms === null || ms === undefined || Number.isNaN(Number(ms))) return "—";
+    return ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms)} ms`;
+  }
+
+  // 48 -> "48 s", 744 -> "12.4 min", 5040 -> "1 h 24 min"
+  function formatAudioTime(seconds) {
+    const total = Number(seconds);
+    if (!Number.isFinite(total) || total <= 0) return "0 s";
+    if (Math.round(total) < 60) return `${Math.round(total)} s`;
+    if (total < 3570) return `${(total / 60).toFixed(1)} min`;
+    const minutes = Math.round(total / 60);
+    const hours = Math.floor(minutes / 60);
+    const rest = minutes % 60;
+    return rest ? `${hours} h ${rest} min` : `${hours} h`;
+  }
+
+  function formatCount(value) {
+    return Number(value || 0).toLocaleString();
   }
 
   /* ---------------------------------------------------------------- theme */
@@ -344,15 +430,106 @@
 
   /* ---------------------------------------------------------------- overlays */
 
+  // Overlays stack: the drawer can sit under a confirm dialog. Only the top one is
+  // interactive; everything below it (and the page) is inert and hidden from AT.
+  const OVERLAY_DIALOGS = { "#entry-overlay": ".drawer", "#modal-root": ".modal" };
+  const FOCUSABLE =
+    'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+
   function lockScroll() {
-    const open = !$("#modal-root").hidden || !$("#entry-overlay").hidden;
-    document.body.style.overflow = open ? "hidden" : "";
+    document.body.style.overflow = state.overlays.length ? "hidden" : "";
+  }
+
+  function setInert(node, on) {
+    if (!node) return;
+    node.inert = on;
+    if (on) node.setAttribute("aria-hidden", "true");
+    else node.removeAttribute("aria-hidden");
+  }
+
+  function syncOverlays() {
+    const stack = state.overlays;
+    const top = stack.length ? stack[stack.length - 1].selector : null;
+    for (const selector of ["#boot-view", "#login-view", "#setup-view", "#app-shell"]) setInert($(selector), stack.length > 0);
+    for (const selector of Object.keys(OVERLAY_DIALOGS)) setInert($(selector), Boolean(top) && selector !== top);
+    lockScroll();
+  }
+
+  function overlayFocusables(dialog) {
+    return $$(FOCUSABLE, dialog).filter((node) => !node.closest("[hidden]") && node.getClientRects().length > 0);
   }
 
   function showOverlay(selector) {
-    state.lastFocus = document.activeElement;
-    $(selector).hidden = false;
-    lockScroll();
+    const overlay = $(selector);
+    if (!state.overlays.some((entry) => entry.selector === selector)) {
+      const trigger = document.activeElement;
+      state.overlays.push({ selector, returnTo: trigger, focusKey: trigger && trigger.dataset ? trigger.dataset.focusKey || "" : "" });
+    }
+    overlay.hidden = false;
+    syncOverlays();
+    // Move focus into the dialog; callers may refine it right after.
+    setTimeout(() => {
+      const dialog = $(OVERLAY_DIALOGS[selector], overlay);
+      if (!dialog || overlay.hidden || dialog.contains(document.activeElement)) return;
+      const body = dialog.querySelector(".modal-body, .drawer-body");
+      const target = (body && overlayFocusables(body)[0]) || overlayFocusables(dialog)[0] || dialog;
+      target.focus({ preventScroll: true });
+    }, 30);
+  }
+
+  function hideOverlay(selector) {
+    const overlay = $(selector);
+    const index = state.overlays.findIndex((entry) => entry.selector === selector);
+    const entry = index >= 0 ? state.overlays.splice(index, 1)[0] : null;
+    const wasTop = index >= 0 && index === state.overlays.length;
+    overlay.hidden = true;
+    syncOverlays();
+    if (!entry || !wasTop) return;
+    let target = entry.returnTo;
+    if ((!target || !target.isConnected) && entry.focusKey) {
+      target = document.querySelector(`[data-focus-key="${entry.focusKey.replace(/"/g, '\\"')}"]`);
+    }
+    if (target && target.isConnected && target.focus && !target.closest("[hidden]")) {
+      target.focus({ preventScroll: true });
+      return;
+    }
+    // The trigger is gone (or never took focus): keep focus inside whatever overlay is still open.
+    const below = state.overlays[state.overlays.length - 1];
+    const dialog = below && $(OVERLAY_DIALOGS[below.selector], $(below.selector));
+    if (dialog) dialog.focus({ preventScroll: true });
+  }
+
+  function closeTopOverlay() {
+    const top = state.overlays[state.overlays.length - 1];
+    if (!top) return;
+    if (top.selector === "#modal-root") closeModal();
+    else closeEntry();
+  }
+
+  function trapFocus(event) {
+    const top = state.overlays[state.overlays.length - 1];
+    if (!top) return;
+    const dialog = $(OVERLAY_DIALOGS[top.selector], $(top.selector));
+    if (!dialog) return;
+    const items = overlayFocusables(dialog);
+    if (!items.length) {
+      event.preventDefault();
+      dialog.focus({ preventScroll: true });
+      return;
+    }
+    const first = items[0];
+    const last = items[items.length - 1];
+    const active = document.activeElement;
+    if (!dialog.contains(active)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus({ preventScroll: true });
+    } else if (event.shiftKey && (active === first || active === dialog)) {
+      event.preventDefault();
+      last.focus({ preventScroll: true });
+    } else if (!event.shiftKey && active === last) {
+      event.preventDefault();
+      first.focus({ preventScroll: true });
+    }
   }
 
   function setModalContent({ title, body, footer = [], className = "" }) {
@@ -363,13 +540,26 @@
   }
 
   function openModal(options) {
+    // Replacing an open dialog must still run the previous one's cleanup (recorder, pairing poll).
+    const previous = state.modalCleanup;
+    state.modalCleanup = null;
+    if (previous) previous();
     state.modalCleanup = options.onClose || null;
+    // A sticky dialog (one-time key) is not closed by a stray click on the backdrop.
+    state.modalSticky = Boolean(options.sticky);
     setModalContent(options);
     showOverlay("#modal-root");
-    setTimeout(() => {
-      const target = $("#modal-body").querySelector("input, select, button, textarea") || $(".modal-head .icon-btn");
-      if (target) target.focus({ preventScroll: true });
-    }, 30);
+  }
+
+  function stopPairTimers() {
+    if (state.pairTimer) {
+      clearInterval(state.pairTimer);
+      state.pairTimer = null;
+    }
+    if (state.pairClock) {
+      clearInterval(state.pairClock);
+      state.pairClock = null;
+    }
   }
 
   function closeModal() {
@@ -377,22 +567,21 @@
     if (overlay.hidden) return;
     const cleanup = state.modalCleanup;
     state.modalCleanup = null;
+    state.modalSticky = false;
     state.pair = null;
-    if (state.pairTimer) {
-      clearInterval(state.pairTimer);
-      state.pairTimer = null;
-    }
-    overlay.hidden = true;
-    lockScroll();
+    stopPairTimers();
+    hideOverlay("#modal-root");
+    // One-time secrets (new API keys) must not linger in the hidden dialog.
+    replace($("#modal-body"));
+    replace($("#modal-foot"));
     if (cleanup) cleanup();
-    if (state.lastFocus && state.lastFocus.focus) state.lastFocus.focus({ preventScroll: true });
   }
 
   function closeEntry() {
     const overlay = $("#entry-overlay");
     if (overlay.hidden) return;
-    overlay.hidden = true;
-    lockScroll();
+    entrySeq += 1;
+    hideOverlay("#entry-overlay");
   }
 
   function closeEverything() {
@@ -402,28 +591,71 @@
 
   /* ---------------------------------------------------------------- boot / auth */
 
+  let staticEventsBound = false;
+
   async function init() {
     hydrateIcons();
     applyTheme();
-    bindStaticEvents();
+    if (!staticEventsBound) {
+      staticEventsBound = true;
+      bindStaticEvents();
+    }
+    await boot();
+  }
+
+  function hideBoot() {
+    $("#boot-view").hidden = true;
+  }
+
+  function showBoot() {
+    $("#login-view").hidden = true;
+    $("#setup-view").hidden = true;
+    $("#app-shell").hidden = true;
+    $("#boot-view").hidden = false;
+    $("#boot-spinner").hidden = false;
+    $("#boot-text").textContent = "Loading the dashboard…";
+    $("#boot-text").classList.remove("form-error");
+    $("#boot-actions").hidden = true;
+  }
+
+  function showBootError(message) {
+    $("#boot-view").hidden = false;
+    $("#boot-spinner").hidden = true;
+    const text = $("#boot-text");
+    text.textContent = message;
+    text.classList.add("form-error");
+    $("#boot-actions").hidden = false;
+    $("#boot-retry").focus({ preventScroll: true });
+  }
+
+  async function boot() {
+    showBoot();
     const onSetupPath = location.pathname.replace(/\/+$/, "") === "/setup";
     const token = onSetupPath ? new URLSearchParams(location.search).get("token") || "" : "";
     let setup = null;
     try {
       const query = token ? `?token=${encodeURIComponent(token)}` : "";
-      setup = await fetch(`/api/setup/status${query}`, { credentials: "same-origin" }).then((response) => response.json());
+      setup = await api(`/api/setup/status${query}`);
     } catch (error) {
-      showLogin("Could not reach the server. Check that it is running.");
+      showBootError(
+        error.timeout || error.network
+          ? `Could not reach the server. ${error.message}`
+          : `The server returned an error: ${error.message}`
+      );
       return;
     }
-    if (setup && setup.setup_required) {
+    if (!setup || typeof setup !== "object") {
+      showBootError("The server sent an unexpected reply. Try again.");
+      return;
+    }
+    if (setup.setup_required) {
       showWizard(token, Boolean(setup.token_valid));
       return;
     }
     if (onSetupPath) history.replaceState(null, "", "/" + location.hash);
     // /api/setup/status already reports the session; asking /api/session again
     // adds a second serial round trip to every dashboard load.
-    if (setup && setup.authenticated) {
+    if (setup.authenticated) {
       state.authenticated = true;
       await enterApp();
     } else {
@@ -437,7 +669,10 @@
       clearInterval(state.refreshTimer);
       state.refreshTimer = null;
     }
+    clearTimeout(state.jobsTimer);
+    state.jobsTimer = null;
     closeEverything();
+    hideBoot();
     $("#setup-view").hidden = true;
     $("#app-shell").hidden = true;
     $("#login-view").hidden = false;
@@ -448,11 +683,14 @@
 
   async function enterApp() {
     state.authenticated = true;
+    hideBoot();
     $("#setup-view").hidden = true;
     $("#login-view").hidden = true;
     $("#app-shell").hidden = false;
     state.history.loaded = false;
+    const recordRoute = takeRecordRoute();
     await showView(routeName(), { scroll: false });
+    if (recordRoute) openRecordRoute(recordRoute);
     // Overview already fetched stats (which include model_status); only ask for
     // the status separately when booting straight into another view.
     syncModelStatusFromStats();
@@ -513,6 +751,21 @@
     return ROUTES.includes(name) ? name : "overview";
   }
 
+  // #/live and #/record open the recorder straight away, for links from other apps
+  // (an Apple Shortcut's "Live text" button, a home-screen bookmark). The hash is
+  // swapped for the overview so a reload does not reopen it.
+  function takeRecordRoute() {
+    const name = (location.hash || "").replace(/^#\/?/, "").split("?")[0];
+    if (name !== "live" && name !== "record") return null;
+    history.replaceState(null, "", "#/overview");
+    return name;
+  }
+
+  function openRecordRoute(mode) {
+    if (document.querySelector(".record-wrap")) return; // already open; never cut a recording short
+    openRecordModal(mode);
+  }
+
   function navigate(name, options = {}) {
     if (routeName() === name && location.hash) {
       showView(name, options);
@@ -521,7 +774,49 @@
     location.hash = `#/${name}`;
   }
 
+  // Inline, per-view error with a Retry. A failed load must never look like an empty list.
+  function clearViewError(name) {
+    const node = document.getElementById(`view-error-${name}`);
+    if (node) node.remove();
+  }
+
+  function setViewError(name, error, retry) {
+    if (error && error.status === 401) return;
+    const view = $(`#view-${name}`);
+    if (!view) return;
+    clearViewError(name);
+    const retryButton = h("button", { class: "btn btn-secondary btn-sm", type: "button" }, icon("refresh"), "Retry");
+    retryButton.addEventListener("click", () => {
+      retryButton.disabled = true;
+      retry();
+    });
+    const node = h(
+      "div",
+      { class: "view-error", id: `view-error-${name}`, role: "alert" },
+      icon("alert"),
+      h("div", {}, h("strong", { text: "Could not load this page" }), h("span", { text: (error && error.message) || "Something went wrong." })),
+      retryButton
+    );
+    const head = $(".view-head", view);
+    if (head) head.after(node);
+    else view.prepend(node);
+  }
+
+  async function guardView(name, load) {
+    try {
+      await load();
+      clearViewError(name);
+      return true;
+    } catch (error) {
+      setViewError(name, error, () => showView(name, { scroll: false }));
+      return false;
+    }
+  }
+
+  let viewSeq = 0;
+
   async function showView(name, { scroll = true } = {}) {
+    const seq = ++viewSeq;
     state.view = name;
     $$(".view").forEach((view) => {
       view.hidden = view.dataset.view !== name;
@@ -533,10 +828,15 @@
       else tab.removeAttribute("aria-current");
     });
     if (scroll) window.scrollTo({ top: 0, behavior: "instant" });
-    if (name === "overview") await loadOverview();
+    if (name === "overview") {
+      const ok = await guardView(name, loadOverview);
+      if (!ok && !state.stats) replace($("#stat-strip"));
+    }
     if (name === "devices") {
-      await loadDevices();
-      renderDeviceCards($("#devices-grid"), "devices");
+      await guardView(name, async () => {
+        await loadDevices();
+        if (seq === viewSeq) renderDeviceCards($("#devices-grid"), "devices");
+      });
     }
     if (name === "history") {
       if (!state.devices.length) {
@@ -547,15 +847,17 @@
         }
       }
       syncDeviceSelect();
+      syncHistoryFilterControls();
+      syncExportLinks();
       // The list DOM is kept while another view is shown; rebuilding it here
       // made every return to History re-render the whole loaded list.
       if (!state.history.loaded) await loadHistory(true);
     }
     if (name === "setup") {
-      await loadSetup();
+      await guardView(name, loadSetup);
     }
     if (name === "settings") {
-      await loadSettings();
+      await guardView(name, loadSettings);
     }
   }
 
@@ -570,7 +872,7 @@
 
   // Every Recent fetch takes a ticket; only the newest one for the current filter may paint.
   let recentSeq = 0;
-  const renderKeys = { recent: "", cards: "", stats: "", select: null };
+  const renderKeys = { recent: "", stats: "", select: null };
 
   function recentQuery() {
     const query = new URLSearchParams({ limit: "20" });
@@ -589,12 +891,9 @@
   function paintOverview({ force = false } = {}) {
     renderStats(force);
     renderFirstDeviceCta();
-    const cardsKey = JSON.stringify(state.devices);
-    if (force || cardsKey !== renderKeys.cards) {
-      renderKeys.cards = cardsKey;
-      renderDeviceCards($("#device-grid"), "overview");
-      renderRecentChips();
-    }
+    // Both are keyed: only devices whose rendered data changed get new nodes.
+    renderDeviceCards($("#device-grid"), "overview");
+    renderRecentChips();
     const recentKey = state.recentFilter + JSON.stringify(state.recent.map((item) => [item.id, item.text]));
     // Unchanged lists are left alone so the 10 s refresh does not steal focus or selection.
     if (force || recentKey !== renderKeys.recent) {
@@ -603,24 +902,22 @@
     }
   }
 
+  // Throws on failure: showView renders the inline error + Retry.
   async function loadOverview() {
     const seq = ++recentSeq;
     const filter = state.recentFilter;
-    try {
-      const [stats, devices, recent] = await Promise.all([
-        api("/api/admin/stats"),
-        api("/api/admin/devices"),
-        api(`/api/admin/transcriptions?${recentQuery()}`),
-      ]);
-      state.stats = stats;
-      state.devices = devices.devices;
-      syncDeviceSelect();
-      if (recentFilterIsStale()) return loadOverview();
-      if (seq === recentSeq && filter === state.recentFilter) state.recent = recent.items;
-      paintOverview({ force: true });
-    } catch (error) {
-      if (error.status !== 401) toast(error.message, "error");
-    }
+    const [stats, devices, recent] = await Promise.all([
+      api("/api/admin/stats"),
+      api("/api/admin/devices"),
+      api(`/api/admin/transcriptions?${recentQuery()}`),
+    ]);
+    state.stats = stats;
+    state.devices = devices.devices;
+    syncDeviceSelect();
+    if (recentFilterIsStale()) return loadOverview();
+    if (seq === recentSeq && filter === state.recentFilter) state.recent = recent.items;
+    paintOverview({ force: true });
+    loadJobs();
   }
 
   async function loadRecent() {
@@ -661,12 +958,13 @@
         if (staleFilter) return loadOverview();
         if (seq === recentSeq && filter === state.recentFilter) state.recent = recent.items;
         paintOverview();
+        if (!state.jobsTimer) loadJobs();
       }
       if (state.view === "devices") renderDeviceCards($("#devices-grid"), "devices");
       if (state.pair) {
-        const device = state.devices.find((item) => item.id === state.pair.deviceId);
-        if (device && device.status === "active" && !state.pair.revealed) state.pair.linked = true;
+        syncPairWithDevices();
         updatePairStatus();
+        updatePairActions();
       }
     } catch (error) {
       /* live refresh is best effort */
@@ -681,12 +979,17 @@
     } catch (error) {
       /* ignore */
     }
-    if (state.view === "overview") {
-      await loadOverview();
-    } else if (state.view === "history") {
-      await loadHistory(true);
-    } else if (state.view === "devices") {
-      renderDeviceCards($("#devices-grid"), "devices");
+    try {
+      if (state.view === "overview") {
+        await loadOverview();
+        clearViewError("overview");
+      } else if (state.view === "history") {
+        await loadHistory(true);
+      } else if (state.view === "devices") {
+        renderDeviceCards($("#devices-grid"), "devices");
+      }
+    } catch (error) {
+      if (error.status !== 401) toast(error.message, "error");
     }
   }
 
@@ -700,7 +1003,7 @@
       h(
         "div",
         { style: "min-width:0" },
-        h("div", { class: "stat-value", text: value }),
+        h("div", { class: "stat-value", text: value, title: value }),
         h("div", { class: "stat-label", text: label }),
         h("div", { class: "stat-sub", text: sub, title: sub })
       )
@@ -714,7 +1017,7 @@
       renderKeys.stats = "";
       replace(
         strip,
-        ...Array.from({ length: 4 }, () =>
+        ...Array.from({ length: 8 }, () =>
           h("div", { class: "stat-tile" }, h("div", { class: "skeleton", style: "width:100%;height:42px" }))
         )
       );
@@ -723,12 +1026,20 @@
     const modelShort = String(stats.model || "—");
     const lastValue = stats.last_transcription_at ? relativeTime(stats.last_transcription_at) : "—";
     const lastSub = stats.last_transcription_at ? absoluteTime(stats.last_transcription_at) : "No transcriptions yet";
+    const samples = Number(stats.latency_samples || 0);
     // The 10 s tick usually returns identical numbers; rebuilding the tiles
     // replaced 24 nodes and forced a layout for nothing. The relative label is
     // part of the key so "just now" still ages on its own.
     const statsKey = JSON.stringify([
       stats.transcriptions_total,
       stats.transcriptions_today,
+      stats.audio_seconds_total,
+      stats.audio_seconds_today,
+      stats.words_total,
+      stats.words_today,
+      stats.latency_p50_ms,
+      stats.latency_p95_ms,
+      samples,
       stats.devices_active,
       stats.devices_pending,
       stats.devices_total,
@@ -743,10 +1054,34 @@
     strip.replaceChildren(
       statTile({
         iconName: "headphones",
-        value: String(stats.transcriptions_total ?? 0),
-        label: "Transcriptions",
-        sub: `${stats.transcriptions_today ?? 0} today`,
+        value: formatCount(stats.transcriptions_total),
+        label: "Transcripts",
+        sub: `${formatCount(stats.transcriptions_today)} today`,
         accent: true,
+      }),
+      statTile({
+        iconName: "waveform",
+        value: formatAudioTime(stats.audio_seconds_total),
+        label: "Audio time",
+        sub: `${formatAudioTime(stats.audio_seconds_today)} today`,
+      }),
+      statTile({
+        iconName: "text",
+        value: formatCount(stats.words_total),
+        label: "Words",
+        sub: `${formatCount(stats.words_today)} today`,
+      }),
+      statTile({
+        iconName: "gauge",
+        value: formatMs(stats.latency_p50_ms),
+        label: "Latency p50",
+        sub: samples ? `Last ${formatCount(samples)} request${samples === 1 ? "" : "s"}` : "No data yet",
+      }),
+      statTile({
+        iconName: "gauge",
+        value: formatMs(stats.latency_p95_ms),
+        label: "Latency p95",
+        sub: samples ? "95% finish faster than this" : "No data yet",
       }),
       statTile({
         iconName: "devices",
@@ -785,6 +1120,12 @@
     return KIND_LABELS[kind] || "Device";
   }
 
+  function deviceAction(device, name, node) {
+    node.dataset.focus = name;
+    node.dataset.focusKey = `device-${device.id}-${name}`;
+    return node;
+  }
+
   function createDeviceCard(device, mode) {
     const card = h("article", {
       class: `device-card is-${statusClass(device)}`,
@@ -814,25 +1155,43 @@
     const preview = (device.last_text_preview || "").trim();
     card.append(h("p", { class: "device-preview" + (preview ? "" : " is-empty"), text: preview || "No transcriptions yet." }));
 
+    if ((device.vocabulary || "").trim()) {
+      card.append(
+        h(
+          "div",
+          { class: "device-tags" },
+          h(
+            "span",
+            { class: "tag", title: `Custom vocabulary: ${device.vocabulary}` },
+            icon("book"),
+            "Custom vocabulary"
+          )
+        )
+      );
+    }
+
     const last = device.last_transcription_at
       ? h("span", { text: relativeTime(device.last_transcription_at), title: absoluteTime(device.last_transcription_at) })
       : h("span", { text: "never" });
+    const count = device.transcription_count ?? 0;
+    const audioSeconds = Number(device.audio_seconds || 0);
     card.append(
       h(
         "div",
         { class: "device-meta" },
         h(
           "span",
-          {},
-          h("strong", { text: String(device.transcription_count ?? 0) }),
-          (device.transcription_count ?? 0) === 1 ? " transcript" : " transcripts"
+          { class: "device-counts" },
+          h("strong", { text: String(count) }),
+          count === 1 ? " transcript" : " transcripts",
+          audioSeconds > 0 ? [" · ", h("strong", { text: formatAudioTime(audioSeconds) }), " audio"] : null
         ),
         last
       )
     );
 
     const actions = h("div", { class: "device-actions" });
-    const historyButton = h("button", { class: "btn btn-quiet", type: "button" }, icon("history"), "History");
+    const historyButton = deviceAction(device, "history", h("button", { class: "btn btn-quiet", type: "button" }, icon("history"), "History"));
     historyButton.addEventListener("click", () => {
       state.history.deviceId = String(device.id);
       state.history.q = "";
@@ -847,42 +1206,68 @@
     if (mode === "devices" && !device.builtin && !device.deleted) {
       if (device.status !== "active") {
         actions.append(
-          h(
-            "button",
-            { class: "btn btn-primary btn-sm", type: "button", onclick: () => pairDevice(device) },
-            icon("qr"),
-            device.status === "revoked" ? "Re-pair" : "Pair"
+          deviceAction(
+            device,
+            "pair",
+            h(
+              "button",
+              { class: "btn btn-primary btn-sm", type: "button", onclick: () => pairDevice(device) },
+              icon("qr"),
+              device.status === "revoked" ? "Re-pair" : "Pair"
+            )
           )
         );
       } else {
         actions.append(
-          h(
-            "button",
-            { class: "btn btn-secondary btn-sm", type: "button", onclick: () => pairDevice(device) },
-            icon("refresh"),
-            "Re-pair"
+          deviceAction(
+            device,
+            "pair",
+            h("button", { class: "btn btn-secondary btn-sm", type: "button", onclick: () => pairDevice(device) }, icon("refresh"), "Re-pair")
+          ),
+          deviceAction(
+            device,
+            "rotate",
+            h(
+              "button",
+              {
+                class: "btn btn-secondary btn-sm",
+                type: "button",
+                title: "Issue a new key now; the old key stops working immediately",
+                onclick: () => rotateDeviceKey(device),
+              },
+              icon("key"),
+              "Rotate key"
+            )
           )
         );
       }
       actions.append(
-        h("button", { class: "btn btn-secondary btn-sm", type: "button", onclick: () => editDevice(device) }, icon("edit"), "Edit")
+        deviceAction(
+          device,
+          "edit",
+          h("button", { class: "btn btn-secondary btn-sm", type: "button", onclick: () => editDevice(device) }, icon("edit"), "Edit")
+        )
       );
       if (device.status === "active") {
         actions.append(
-          h("button", { class: "btn btn-quiet btn-sm", type: "button", onclick: () => revokeDevice(device) }, "Revoke")
+          deviceAction(device, "revoke", h("button", { class: "btn btn-quiet btn-sm", type: "button", onclick: () => revokeDevice(device) }, "Revoke"))
         );
       }
       actions.append(
-        h(
-          "button",
-          { class: "btn btn-quiet btn-sm danger-text", type: "button", onclick: () => deleteDevice(device) },
-          icon("trash"),
-          "Delete"
+        deviceAction(
+          device,
+          "delete",
+          h(
+            "button",
+            { class: "btn btn-quiet btn-sm danger-text", type: "button", onclick: () => deleteDevice(device) },
+            icon("trash"),
+            "Delete"
+          )
         )
       );
     } else if (mode === "overview" && device.status === "pending" && !device.builtin) {
       actions.append(
-        h("button", { class: "btn btn-quiet btn-sm", type: "button", onclick: () => pairDevice(device) }, icon("qr"), "Pair")
+        deviceAction(device, "pair", h("button", { class: "btn btn-quiet btn-sm", type: "button", onclick: () => pairDevice(device) }, icon("qr"), "Pair"))
       );
     }
 
@@ -916,9 +1301,16 @@
     return card;
   }
 
+  // Cards are keyed by what they render. An unchanged device keeps its DOM node
+  // (and so its hover, focus and scroll), instead of being rebuilt every 10 s tick.
+  function deviceCardKey(device, mode) {
+    return JSON.stringify([mode, device, relativeTime(device.last_seen_at), relativeTime(device.last_transcription_at)]);
+  }
+
   function renderDeviceCards(container, mode) {
     if (!container) return;
     if (!state.devices.length) {
+      container.dataset.cards = "";
       container.replaceChildren(
         emptyState({
           iconName: "devices",
@@ -929,43 +1321,120 @@
       );
       return;
     }
+    if (container.dataset.cards !== mode) {
+      container.replaceChildren();
+      container.dataset.cards = mode;
+    }
     const sorted = [...state.devices].sort((a, b) => Number(a.builtin) - Number(b.builtin) || a.id - b.id);
-    container.replaceChildren(...sorted.map((device) => createDeviceCard(device, mode)));
+    const existing = new Map();
+    for (const child of Array.from(container.children)) {
+      if (child.dataset.deviceId) existing.set(child.dataset.deviceId, child);
+      else child.remove();
+    }
+    const active = document.activeElement;
+    let refocus = null;
+    const next = sorted.map((device) => {
+      const id = String(device.id);
+      const key = deviceCardKey(device, mode);
+      const old = existing.get(id);
+      existing.delete(id);
+      if (old && old.dataset.renderKey === key) return old;
+      const fresh = createDeviceCard(device, mode);
+      fresh.dataset.deviceId = id;
+      fresh.dataset.renderKey = key;
+      if (old) {
+        if (active && old.contains(active) && active.dataset.focus) refocus = { card: fresh, name: active.dataset.focus };
+        old.remove();
+      }
+      return fresh;
+    });
+    for (const gone of existing.values()) gone.remove();
+    next.forEach((node, index) => {
+      if (container.children[index] !== node) container.insertBefore(node, container.children[index] || null);
+    });
+    if (refocus) {
+      const target = refocus.card.querySelector(`[data-focus="${refocus.name}"]`);
+      if (target) target.focus({ preventScroll: true });
+    }
   }
 
   function renderRecentChips() {
     const chips = $("#recent-chips");
     const total = state.devices.reduce((sum, device) => sum + (device.transcription_count || 0), 0);
-    const options = [{ id: "all", label: "All", count: total }, ...state.devices.map((device) => ({ id: String(device.id), label: device.display_name, count: device.transcription_count || 0 }))];
-    chips.replaceChildren(
-      ...options.map((option) =>
-        h(
+    const totalAudio = state.devices.reduce((sum, device) => sum + (device.audio_seconds || 0), 0);
+    const options = [
+      { id: "all", label: "All", count: total, audio: totalAudio },
+      ...state.devices.map((device) => ({
+        id: String(device.id),
+        label: device.display_name,
+        count: device.transcription_count || 0,
+        audio: device.audio_seconds || 0,
+      })),
+    ];
+    // Chips are updated in place so a focused or hovered chip survives the live refresh.
+    const existing = new Map(Array.from(chips.children).map((node) => [node.dataset.id, node]));
+    const next = options.map((option) => {
+      let node = existing.get(option.id);
+      existing.delete(option.id);
+      if (!node) {
+        node = h(
           "button",
-          {
-            class: "chip" + (String(state.recentFilter) === option.id ? " active" : ""),
-            type: "button",
-            role: "tab",
-            "aria-selected": String(state.recentFilter) === option.id,
-            onclick: () => {
-              state.recentFilter = option.id;
-              renderRecentChips();
-              loadRecent();
-            },
-          },
-          option.label,
-          h("span", { class: "chip-count", text: String(option.count) })
-        )
-      )
-    );
+          { class: "chip", type: "button", role: "tab", dataset: { id: option.id } },
+          h("span", { class: "chip-label" }),
+          h("span", { class: "chip-count" }),
+          h("span", { class: "chip-audio" })
+        );
+        node.addEventListener("click", () => {
+          state.recentFilter = node.dataset.id;
+          renderRecentChips();
+          loadRecent();
+        });
+      }
+      const selected = String(state.recentFilter) === option.id;
+      node.classList.toggle("active", selected);
+      node.setAttribute("aria-selected", String(selected));
+      const [label, countNode, audioNode] = node.children;
+      if (label.textContent !== option.label) label.textContent = option.label;
+      if (countNode.textContent !== String(option.count)) countNode.textContent = String(option.count);
+      const audioText = option.audio > 0 ? formatAudioTime(option.audio) : "";
+      if (audioNode.textContent !== audioText) audioNode.textContent = audioText;
+      audioNode.hidden = !audioText;
+      node.title = `${option.label}: ${option.count} transcript${option.count === 1 ? "" : "s"}${audioText ? ` · ${audioText} of audio` : ""}`;
+      return node;
+    });
+    for (const gone of existing.values()) gone.remove();
+    next.forEach((node, index) => {
+      if (chips.children[index] !== node) chips.insertBefore(node, chips.children[index] || null);
+    });
   }
 
+  function snippet(text, length = 40) {
+    const clean = String(text || "").replace(/\s+/g, " ").trim();
+    return clean.length > length ? clean.slice(0, length - 1) + "…" : clean;
+  }
+
+  // The row is a plain container. Opening it is a real <button> that covers the row
+  // (stretched via ::after), and Copy is its sibling, never a button inside a button.
   function entryRow(item, { grouped = false } = {}) {
-    const row = h("article", {
-      class: "entry",
-      tabindex: "0",
-      role: "button",
-      "aria-label": "Open transcription",
-    });
+    const row = h("article", { class: "entry" + (item.starred ? " is-starred" : ""), dataset: { entryId: String(item.id), grouped: grouped ? "1" : "" } });
+    const open = h(
+      "button",
+      {
+        class: "entry-open",
+        type: "button",
+        "aria-label": item.text ? null : "Open transcription (no text)",
+        dataset: { focusKey: `entry-${item.id}` },
+      },
+      item.title ? h("span", { class: "entry-title", text: item.title }) : null,
+      h("span", { class: "entry-text", text: item.text })
+    );
+    const tags = [];
+    if (item.endpoint === "live") tags.push(h("span", { class: "lang live", text: "Live" }));
+    else if (item.endpoint === "job") tags.push(h("span", { class: "lang", text: "File" }));
+    if (item.cleanup_status === "applied") tags.push(h("span", { class: "lang", text: "Cleaned" }));
+    else if (item.cleanup_status === "failed") tags.push(h("span", { class: "lang warn", text: "Cleanup failed" }));
+    if (item.edited_at) tags.push(h("span", { class: "lang", text: "Edited" }));
+    for (const tag of item.tags || []) tags.push(h("span", { class: "tag-pill", text: `#${tag}` }));
     row.append(
       h(
         "div",
@@ -973,40 +1442,51 @@
         h("strong", { text: grouped ? clockTime(item.created_at) : relativeTime(item.created_at) }),
         h("span", { text: grouped ? formatDuration(item.audio_duration_s) : clockTime(item.created_at) })
       ),
-      h("span", { class: "entry-dot" + (item.task === "translate" ? " translate" : "") }),
+      h("span", { class: "entry-dot" + (item.task === "translate" ? " translate" : ""), "aria-hidden": "true" }),
       h(
         "div",
         { class: "entry-body" },
-        h("p", { class: "entry-text", text: item.text }),
+        open,
         h(
           "div",
           { class: "entry-meta" },
           h("span", { text: item.device_name || "Deleted device" }),
-          h("span", { class: "sep", text: "·" }),
-          h("span", { class: "lang", text: languageSummary(item) })
+          h("span", { class: "sep", text: "·", "aria-hidden": "true" }),
+          h("span", { class: "lang", text: languageSummary(item) }),
+          ...tags
         )
       )
     );
     const copy = h(
       "button",
-      { class: "icon-btn entry-copy", type: "button", "aria-label": "Copy transcription", title: "Copy" },
+      {
+        class: "icon-btn entry-copy",
+        type: "button",
+        "aria-label": item.text ? `Copy: ${snippet(item.text)}` : "Copy transcription",
+        title: "Copy",
+      },
       icon("copy")
     );
-    copy.addEventListener("click", (event) => {
-      event.stopPropagation();
-      copyText(item.text);
-    });
-    row.append(copy);
+    copy.addEventListener("click", () => copyText(item.text));
+    const star = h(
+      "button",
+      {
+        class: "icon-btn entry-star" + (item.starred ? " on" : ""),
+        type: "button",
+        "aria-pressed": String(Boolean(item.starred)),
+        "aria-label": item.starred ? "Unstar" : "Star",
+        title: item.starred ? "Unstar" : "Star",
+      },
+      icon(item.starred ? "star-filled" : "star")
+    );
+    star.addEventListener("click", () => updateNote(item, { starred: !item.starred }));
+    row.append(h("div", { class: "entry-actions" }, star, copy));
+    open.addEventListener("click", () => openEntry(item.id));
+    // Mouse users can click anywhere on the row; keyboard users have the button.
     row.addEventListener("click", (event) => {
       if (event.target.closest("button, a")) return;
+      open.focus({ preventScroll: true });
       openEntry(item.id);
-    });
-    row.addEventListener("keydown", (event) => {
-      if (event.target.closest("button, a")) return;
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        openEntry(item.id);
-      }
     });
     return row;
   }
@@ -1079,12 +1559,13 @@
       history.cursor = null;
     }
     const seq = history.seq;
-    const query = new URLSearchParams({ limit: "50" });
-    if (history.q) query.set("q", history.q);
-    if (history.deviceId) query.set("device_id", history.deviceId);
+    const query = new URLSearchParams({ limit: "50", ...historyFilterParams() });
     if (!reset && history.cursor) query.set("before", history.cursor);
+    syncExportLinks();
+    if (reset) loadTags();
     history.loading = true;
     $("#history-list").classList.add("is-loading");
+    $("#history-list").setAttribute("aria-busy", "true");
     try {
       const payload = await api(`/api/admin/transcriptions?${query}`);
       if (seq !== history.seq) return;
@@ -1094,11 +1575,32 @@
       history.loaded = true;
       renderHistory({ append: !reset && beforeCount > 0 });
     } catch (error) {
-      if (seq === history.seq && error.status !== 401) toast(error.message, "error");
+      if (seq === history.seq && error.status !== 401) {
+        if (reset || !history.items.length) {
+          // A failed (re)load must not look like an empty history.
+          history.items = [];
+          history.cursor = null;
+          history.loaded = false;
+          history.rendered = 0;
+          $("#history-meta").textContent = "";
+          $("#load-more").hidden = true;
+          $("#history-list").replaceChildren(
+            emptyState({
+              iconName: "alert",
+              title: "Could not load history",
+              message: error.message,
+              action: { label: "Retry", onClick: () => loadHistory(true) },
+            })
+          );
+        } else {
+          toast(error.message, "error");
+        }
+      }
     } finally {
       if (seq === history.seq) {
         history.loading = false;
         $("#history-list").classList.remove("is-loading");
+        $("#history-list").removeAttribute("aria-busy");
       }
     }
   }
@@ -1114,22 +1616,28 @@
       const device = state.devices.find((item) => String(item.id) === history.deviceId);
       if (device) filters.push(device.display_name);
     }
+    if (history.tag) filters.push(`#${history.tag}`);
+    if (history.starred) filters.push("starred");
     if (!history.items.length) {
+      const filtered = Boolean(history.q || history.tag || history.starred);
       meta.textContent = filters.length ? `No matches for ${filters.join(" · ")}` : "";
       list.replaceChildren(
         emptyState({
-          iconName: history.q ? "search" : "inbox",
-          title: history.q ? "No matching transcripts" : "Your history is empty",
-          message: history.q
-            ? "Try fewer words, or clear the device filter."
+          iconName: history.q ? "search" : history.starred ? "star" : "inbox",
+          title: filtered ? "No matching transcripts" : "Your history is empty",
+          message: filtered
+            ? "Try fewer words, or clear the filters."
             : "Every transcription from every device lands here as text.",
-          action: history.q
+          action: filtered
             ? {
-                label: "Clear search",
+                label: "Clear filters",
                 onClick: () => {
                   $("#history-search").value = "";
                   $("#history-clear").hidden = true;
                   history.q = "";
+                  history.tag = "";
+                  history.starred = false;
+                  syncHistoryFilterControls();
                   loadHistory(true);
                 },
               }
@@ -1202,6 +1710,147 @@
     flush();
   }
 
+  /* ---------------------------------------------------------------- notes: filters, tags, edits */
+
+  function historyFilterParams() {
+    const history = state.history;
+    const params = {};
+    if (history.q) params.q = history.q;
+    if (history.deviceId) params.device_id = history.deviceId;
+    if (history.tag) params.tag = history.tag;
+    if (history.starred) params.starred = "1";
+    return params;
+  }
+
+  // The Export menu downloads exactly what the list shows.
+  function syncExportLinks() {
+    const params = historyFilterParams();
+    $$("#history-export [data-export]").forEach((link) => {
+      link.href = `/api/admin/export?${new URLSearchParams({ format: link.dataset.export, ...params })}`;
+    });
+  }
+
+  async function loadTags() {
+    try {
+      const payload = await api("/api/admin/tags");
+      state.tags = payload.tags || [];
+    } catch (error) {
+      return;
+    }
+    syncTagSelect();
+  }
+
+  function syncTagSelect() {
+    const select = $("#history-tag");
+    if (!select) return;
+    const current = state.history.tag;
+    const names = state.tags.map((tag) => tag.name);
+    if (current && !names.some((name) => name.toLowerCase() === current.toLowerCase())) names.unshift(current);
+    $("#history-tag-wrap").hidden = !names.length;
+    const options = [new Option("All tags", ""), ...names.map((name) => new Option(`#${name}`, name))];
+    select.replaceChildren(...options);
+    select.value = current;
+  }
+
+  function syncHistoryFilterControls() {
+    const starred = $("#history-starred");
+    starred.classList.toggle("active", state.history.starred);
+    starred.setAttribute("aria-pressed", String(state.history.starred));
+    starred.replaceChildren(icon(state.history.starred ? "star-filled" : "star"), h("span", { text: "Starred" }));
+    syncTagSelect();
+  }
+
+  // Replace one note everywhere it is shown (lists, recent, open drawer).
+  function applyItemUpdate(item) {
+    const swap = (list) => list.map((entry) => (entry.id === item.id ? { ...entry, ...item } : entry));
+    state.history.items = swap(state.history.items);
+    state.recent = swap(state.recent);
+    const merged =
+      state.history.items.find((entry) => entry.id === item.id) || state.recent.find((entry) => entry.id === item.id) || item;
+    $$(`.entry[data-entry-id="${item.id}"]`).forEach((row) => {
+      const fresh = entryRow(merged, { grouped: row.dataset.grouped === "1" });
+      row.replaceWith(fresh);
+    });
+    renderKeys.recent = state.recentFilter + JSON.stringify(state.recent.map((entry) => [entry.id, entry.text]));
+    const drawer = $("#entry-overlay");
+    if (!drawer.hidden && $("#entry-body").dataset.entryId === String(item.id)) {
+      const scroll = $("#entry-body").scrollTop;
+      renderEntry(merged);
+      $("#entry-body").scrollTop = scroll;
+    }
+    return merged;
+  }
+
+  async function updateNote(item, changes, { quiet = false } = {}) {
+    try {
+      const updated = await api(`/api/admin/transcriptions/${item.id}`, { method: "PATCH", body: changes });
+      Object.assign(item, updated);
+      applyItemUpdate(updated);
+      if ("tags" in changes) loadTags();
+      if (!quiet) {
+        if ("starred" in changes) toast(updated.starred ? "Starred" : "Unstarred");
+        else toast("Saved");
+      }
+      return updated;
+    } catch (error) {
+      toast(error.message, "error");
+      return null;
+    }
+  }
+
+  function noteMarkdown(item) {
+    const lines = [];
+    if (item.title) lines.push(`## ${item.title}`, "");
+    lines.push(item.text || "");
+    if (item.tags && item.tags.length) lines.push("", item.tags.map((tag) => `#${tag.replace(/\s+/g, "-")}`).join(" "));
+    lines.push("", `_${item.device_name || "Deleted device"} · ${absoluteTime(item.created_at)}_`);
+    return lines.join("\n");
+  }
+
+  function tagEditor(item) {
+    const listId = "tag-suggestions";
+    const wrap = h("div", { class: "tag-editor" });
+    const input = h("input", {
+      type: "text",
+      class: "tag-input",
+      placeholder: item.tags && item.tags.length ? "Add tag…" : "Add tags, e.g. work, ideas",
+      list: listId,
+      maxlength: "40",
+      "aria-label": "Add a tag",
+      autocomplete: "off",
+    });
+    const datalist = h("datalist", { id: listId }, ...state.tags.map((tag) => h("option", { value: tag.name })));
+    const save = (tags) => updateNote(item, { tags }, { quiet: true });
+    for (const tag of item.tags || []) {
+      const remove = h("button", { type: "button", class: "tag-remove", "aria-label": `Remove tag ${tag}` }, icon("x"));
+      remove.addEventListener("click", () => save((item.tags || []).filter((name) => name !== tag)));
+      wrap.append(h("span", { class: "tag-chip" }, h("span", { text: `#${tag}` }), remove));
+    }
+    const commit = () => {
+      const added = input.value
+        .split(",")
+        .map((value) => value.trim().replace(/^#/, ""))
+        .filter(Boolean);
+      if (!added.length) return;
+      input.value = "";
+      save([...(item.tags || []), ...added]);
+    };
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === ",") {
+        event.preventDefault();
+        commit();
+      } else if (event.key === "Backspace" && !input.value && item.tags && item.tags.length) {
+        save(item.tags.slice(0, -1));
+      }
+    });
+    input.addEventListener("change", () => {
+      // Picking a suggestion from the datalist.
+      if (state.tags.some((tag) => tag.name === input.value.trim())) commit();
+    });
+    wrap.append(input, datalist);
+    return wrap;
+  }
+
   /* ---------------------------------------------------------------- entry detail */
 
   let entrySeq = 0;
@@ -1209,8 +1858,7 @@
   async function openEntry(id) {
     const seq = ++entrySeq;
     const overlay = $("#entry-overlay");
-    overlay.hidden = false;
-    lockScroll();
+    showOverlay("#entry-overlay");
     $("#entry-title").textContent = `Entry #${id}`;
     const known =
       state.history.items.find((item) => String(item.id) === String(id)) ||
@@ -1219,11 +1867,11 @@
       // The list already holds every field the drawer shows; opening it should
       // not wait for another round trip.
       renderEntry(known);
-      setTimeout(() => $(".drawer-head .icon-btn").focus({ preventScroll: true }), 30);
+      focusEntryClose();
       return;
     }
     replace($("#entry-body"), h("div", { class: "skeleton", style: "height:120px;margin-bottom:18px" }), h("div", { class: "skeleton", style: "height:220px" }));
-    setTimeout(() => $(".drawer-head .icon-btn").focus({ preventScroll: true }), 30);
+    focusEntryClose();
     try {
       const item = await api(`/api/admin/transcriptions/${id}`);
       // A later open (or close + reopen) supersedes this response.
@@ -1231,27 +1879,197 @@
       renderEntry(item);
     } catch (error) {
       if (overlay.hidden || seq !== entrySeq) return;
-      replace($("#entry-body"), emptyState({ iconName: "alert", title: "Could not load this entry", message: error.message }));
+      replace(
+        $("#entry-body"),
+        emptyState({
+          iconName: "alert",
+          title: "Could not load this entry",
+          message: error.message,
+          action: { label: "Retry", onClick: () => openEntry(id) },
+        })
+      );
     }
+  }
+
+  function focusEntryClose() {
+    setTimeout(() => {
+      const top = state.overlays[state.overlays.length - 1];
+      if (top && top.selector === "#entry-overlay") $(".drawer-head .icon-btn").focus({ preventScroll: true });
+    }, 40);
+  }
+
+  /* Original vs cleaned text — shared by the entry drawer and the web recorder. */
+
+  function cleanupBadgeText(item) {
+    if (item.cleanup_status === "applied") return `Cleaned by ${item.cleanup_model || "the cleanup model"}`;
+    if (item.cleanup_status === "failed") return "Failed";
+    return "Skipped";
+  }
+
+  function cleanupBadge({ status, model, ms, error }) {
+    if (!status || status === "off") return null;
+    let label;
+    let tone;
+    if (status === "edited") {
+      label = "Edited by hand";
+      tone = "applied";
+    } else if (status === "applied") {
+      label = `Cleaned by ${model || "the cleanup model"}${ms !== null && ms !== undefined ? ` · ${formatMs(ms)}` : ""}`;
+      tone = "applied";
+    } else if (status === "failed") {
+      label = "Cleanup failed — showing original";
+      tone = "failed";
+    } else {
+      label = "Cleanup skipped";
+      tone = "skipped";
+    }
+    return h(
+      "span",
+      { class: `cleanup-badge ${tone}`, title: error || null },
+      icon(status === "failed" ? "alert" : status === "edited" ? "edit" : status === "applied" ? "sparkles" : "clock"),
+      h("span", { text: label })
+    );
+  }
+
+  function segmented({ label, options, value, onChange }) {
+    const group = h("div", { class: "seg", role: "group", "aria-label": label });
+    const buttons = options.map((option) => {
+      const button = h("button", { class: "seg-btn", type: "button", disabled: option.disabled ? true : null, title: option.title || null }, option.label);
+      button.addEventListener("click", () => {
+        set(option.id);
+        onChange(option.id);
+      });
+      group.append(button);
+      return button;
+    });
+    function set(id) {
+      buttons.forEach((button, index) => {
+        const on = options[index].id === id;
+        button.classList.toggle("active", on);
+        button.setAttribute("aria-pressed", String(on));
+      });
+    }
+    set(value);
+    group.set = set;
+    return group;
+  }
+
+  // Returns {bar, view(), text()} for an item that carries raw_text, or null.
+  function cleanupToggle(source, onChange) {
+    if (typeof source.raw_text !== "string") return null;
+    const failed = source.cleanup.status === "failed";
+    const edited = source.cleanup.status === "edited";
+    let view = failed ? "original" : "cleaned";
+    const control = segmented({
+      label: "Text version",
+      value: view,
+      options: [
+        { id: "cleaned", label: edited ? "Edited" : "Cleaned", disabled: failed, title: failed ? "Cleanup did not produce a result" : null },
+        { id: "original", label: "Original" },
+      ],
+      onChange: (next) => {
+        view = next;
+        onChange();
+      },
+    });
+    const badge = cleanupBadge(source.cleanup);
+    return {
+      bar: h("div", { class: "cleanup-bar" }, control, badge),
+      view: () => view,
+      text: () => (view === "original" ? source.raw_text : source.text),
+    };
   }
 
   function renderEntry(item) {
     $("#entry-title").textContent = `Entry #${item.id}`;
+    $("#entry-body").dataset.entryId = String(item.id);
     const meta = [
       ["Device", item.device_name || "Deleted device"],
       ["Captured", absoluteTime(item.created_at)],
+      ["Source", item.endpoint === "live" ? "Live dictation" : item.endpoint === "job" ? "Background job" : item.endpoint === "web" ? "Dashboard recorder" : item.endpoint === "note" ? "Saved text (no audio)" : item.endpoint || "—"],
       ["Detected", `${languageLabel(item.detected_language)} (${item.detected_language || "?"})`],
       ["Task", item.task === "translate" ? "Translate to English" : "Transcribe"],
       ["Audio duration", formatDuration(item.audio_duration_s)],
       ["Processing", formatMs(item.processing_ms)],
       ["Model", item.model || "—"],
-      ["Endpoint", item.endpoint || "—"],
     ];
+    if (item.edited_at) meta.push(["Edited", absoluteTime(item.edited_at)]);
     if (item.language_probability !== null && item.language_probability !== undefined) {
       meta.push(["Language confidence", `${Math.round(item.language_probability * 100)}%`]);
     }
+
+    // Title: saved when the field loses focus or Enter is pressed.
+    const titleInput = h("input", {
+      type: "text",
+      class: "entry-title-input",
+      value: item.title || "",
+      placeholder: "Add a title",
+      maxlength: "200",
+      "aria-label": "Title",
+    });
+    const saveTitle = () => {
+      const value = titleInput.value.trim();
+      if (value !== (item.title || "")) updateNote(item, { title: value }, { quiet: true });
+    };
+    titleInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        titleInput.blur();
+      }
+    });
+    titleInput.addEventListener("blur", saveTitle);
+
+    const full = h("p", { class: "entry-full", text: item.text });
+    const status = item.cleanup_status || (item.edited_at ? "edited" : null);
+    const toggle = cleanupToggle(
+      { text: item.text, raw_text: item.raw_text, cleanup: { status, model: item.cleanup_model, ms: item.cleanup_ms } },
+      () => {
+        full.textContent = toggle.text();
+        full.classList.toggle("is-original", toggle.view() === "original");
+      }
+    );
+    if (toggle) {
+      full.textContent = toggle.text();
+      full.classList.toggle("is-original", toggle.view() === "original");
+    } else if (item.cleanup_status) {
+      // Status without a stored original (e.g. an older row): still say what happened.
+      meta.push(["Cleanup", cleanupBadgeText(item)]);
+    }
+    const textBlock = h("div", { class: "entry-text-block" }, full);
+
+    const edit = h("button", { class: "btn btn-secondary", type: "button" }, icon("edit"), "Edit text");
+    edit.addEventListener("click", () => {
+      const area = h("textarea", { class: "entry-edit", rows: String(Math.min(16, Math.max(4, Math.ceil((item.text || "").length / 60)))), "aria-label": "Transcript text" }, item.text || "");
+      const save = h("button", { class: "btn btn-primary btn-sm", type: "button" }, icon("check"), "Save");
+      const cancel = h("button", { class: "btn btn-secondary btn-sm", type: "button" }, "Cancel");
+      cancel.addEventListener("click", () => renderEntry(item));
+      save.addEventListener("click", async () => {
+        const value = area.value.trim();
+        if (!value) {
+          toast("The note text cannot be empty.", "error");
+          return;
+        }
+        save.disabled = true;
+        if (value === item.text) renderEntry(item);
+        else if (!(await updateNote(item, { text: value }))) save.disabled = false;
+      });
+      area.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) save.click();
+      });
+      replace(textBlock, area, h("div", { class: "entry-edit-actions" }, h("span", { class: "muted", text: "The original stays available." }), cancel, save));
+      if (toggle) toggle.bar.hidden = true;
+      area.focus();
+    });
+
+    const star = h("button", { class: "btn btn-secondary" + (item.starred ? " is-on" : ""), type: "button", "aria-pressed": String(Boolean(item.starred)) }, icon(item.starred ? "star-filled" : "star"), item.starred ? "Starred" : "Star");
+    star.addEventListener("click", () => updateNote(item, { starred: !item.starred }));
     const copy = h("button", { class: "btn btn-primary", type: "button" }, icon("copy"), "Copy text");
-    copy.addEventListener("click", () => copyText(item.text));
+    copy.addEventListener("click", () => {
+      const original = toggle && toggle.view() === "original";
+      copyText(toggle ? toggle.text() : item.text, original ? "Original text copied" : "Copied");
+    });
+    const copyMd = h("button", { class: "btn btn-secondary", type: "button" }, icon("book"), "Copy as Markdown");
+    copyMd.addEventListener("click", () => copyText(noteMarkdown(item), "Markdown copied"));
     const remove = h("button", { class: "btn btn-danger", type: "button" }, icon("trash"), "Delete");
     remove.addEventListener("click", async () => {
       const result = await confirmAction({
@@ -1272,13 +2090,16 @@
     });
     replace(
       $("#entry-body"),
-      h("p", { class: "entry-full", text: item.text }),
+      titleInput,
+      toggle ? toggle.bar : null,
+      textBlock,
+      h("div", { class: "entry-tags" }, icon("tag"), tagEditor(item)),
+      h("div", { class: "detail-actions" }, copy, star, edit, copyMd, remove),
       h(
         "dl",
         { class: "detail-meta" },
         ...meta.map(([label, value]) => h("div", {}, h("dt", { text: label }), h("dd", { text: value })))
-      ),
-      h("div", { class: "detail-actions" }, copy, remove)
+      )
     );
   }
 
@@ -1324,6 +2145,39 @@
       const query = result.checked ? "?delete_history=true" : "?delete_history=false";
       await api(`/api/admin/devices/${device.id}${query}`, { method: "DELETE" });
       toast(result.checked ? "Device and its history deleted" : "Device deleted; history kept");
+      refreshAfterMutation();
+    } catch (error) {
+      toast(error.message, "error");
+    }
+  }
+
+  async function rotateDeviceKey(device) {
+    const confirmed = await confirmAction({
+      title: `Rotate the key for ${device.display_name}?`,
+      message:
+        "A new key is created and the current one stops working immediately, so the device gets errors until you paste the new key into it. " +
+        "The new key is shown once, so have the device ready. Any open pairing link for this device is cancelled.",
+      confirmLabel: "Rotate key",
+      danger: true,
+    });
+    if (!confirmed) return;
+    try {
+      const payload = await api(`/api/admin/devices/${device.id}/rotate`, { method: "POST" });
+      state.devices = state.devices.map((item) => (item.id === device.id ? { ...item, ...payload.device } : item));
+      const done = h("button", { class: "btn btn-primary", type: "button" }, "Done");
+      done.addEventListener("click", closeModal);
+      openModal({
+        title: `New key for ${payload.device.display_name}`,
+        body: [
+          h("p", { class: "modal-intro", text: "The previous key no longer works. Paste this key into the device now." }),
+          revealPanel(payload, {
+            heading: "New API key — shown once",
+            note: "Copy it before closing this window. It cannot be shown again; rotate again if it is lost.",
+          }),
+        ],
+        footer: [done],
+        sticky: true,
+      });
       refreshAfterMutation();
     } catch (error) {
       toast(error.message, "error");
@@ -1376,6 +2230,8 @@
     setTimeout(() => nameInput.focus(), 30);
   }
 
+  const VOCABULARY_MAX = 1000;
+
   function editDevice(device) {
     const nameInput = h("input", { id: "edit-device-name", type: "text", maxlength: "80", value: device.name, required: "required" });
     const select = h(
@@ -1385,25 +2241,75 @@
         .filter(([kind]) => kind !== "web" || device.kind === "web")
         .map(([kind, label]) => new Option(label, kind, false, device.kind === kind))
     );
+    const vocabulary = h(
+      "textarea",
+      {
+        id: "edit-device-vocabulary",
+        rows: "4",
+        maxlength: String(VOCABULARY_MAX),
+        spellcheck: "false",
+        placeholder: "e.g. Kubernetes, Priya Raghavan, Whisper Hub",
+        "aria-describedby": "edit-device-vocabulary-note",
+      },
+      device.vocabulary || ""
+    );
+    const counter = h("span", { class: "field-counter", "aria-hidden": "true" });
+    const syncCounter = () => {
+      counter.textContent = `${vocabulary.value.length} / ${VOCABULARY_MAX}`;
+    };
+    vocabulary.addEventListener("input", syncCounter);
+    syncCounter();
+    const forwardNote = h("p", { class: "field-note forward-note" });
+    const error = h("p", { class: "form-error", role: "alert", hidden: true });
     const form = h(
       "form",
       { id: "edit-device-form" },
       h("div", { class: "field" }, h("label", { for: "edit-device-name", text: "Name" }), nameInput),
-      h("div", { class: "field" }, h("label", { for: "edit-device-kind", text: "Kind" }), select)
+      h("div", { class: "field" }, h("label", { for: "edit-device-kind", text: "Kind" }), select),
+      h(
+        "div",
+        { class: "field" },
+        h("label", { for: "edit-device-vocabulary", text: "Custom vocabulary" }),
+        vocabulary,
+        h(
+          "p",
+          { class: "field-note field-note-row", id: "edit-device-vocabulary-note" },
+          h("span", { text: "Names, jargon and product terms Whisper should spell correctly. Leave empty to use the hub default." }),
+          counter
+        )
+      ),
+      forwardNote,
+      error
     );
+    api("/api/admin/destinations")
+      .then((payload) => {
+        const targets = payload.destinations.filter((item) => item.enabled && (!item.device_ids || item.device_ids.includes(device.id)));
+        replace(
+          forwardNote,
+          icon("send"),
+          h("span", { text: targets.length ? `Forwarded to ${targets.map((item) => item.name).join(", ")}.` : "Not forwarded anywhere." }),
+          h("a", { class: "link", href: "#/settings", onclick: () => closeModal(), text: "Manage forwarding" })
+        );
+      })
+      .catch(() => {});
     const cancel = h("button", { class: "btn btn-secondary", type: "button" }, "Cancel");
     cancel.addEventListener("click", closeModal);
     const save = h("button", { class: "btn btn-primary", type: "submit", form: "edit-device-form" }, "Save changes");
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
+      error.hidden = true;
       save.disabled = true;
       try {
-        await api(`/api/admin/devices/${device.id}`, { method: "PATCH", body: { name: nameInput.value.trim(), kind: select.value } });
+        await api(`/api/admin/devices/${device.id}`, {
+          method: "PATCH",
+          body: { name: nameInput.value.trim(), kind: select.value, vocabulary: vocabulary.value.trim() },
+        });
         closeModal();
         toast("Device updated");
         refreshAfterMutation();
-      } catch (error) {
-        toast(error.message, "error");
+      } catch (failure) {
+        error.textContent = failure.message;
+        error.hidden = false;
       } finally {
         save.disabled = false;
       }
@@ -1445,68 +2351,166 @@
 
   /* ---------------------------------------------------------------- pairing modal */
 
+  // The server reports whether the device's latest pairing code is open, claimed or
+  // expired, so "linked" never depends on guessing from the device status.
+  function syncPairWithDevices() {
+    const pair = state.pair;
+    if (!pair) return;
+    const current = state.devices.find((item) => item.id === pair.deviceId);
+    if (!current) return;
+    pair.device = current;
+    if (current.deleted) pair.deleted = true;
+  }
+
+  async function pollPairingState() {
+    const pair = state.pair;
+    if (!pair) return;
+    try {
+      const payload = await api(`/api/admin/devices/${pair.deviceId}/pairing`);
+      if (state.pair !== pair) return;
+      const info = payload.pairing;
+      if (!info) {
+        // The code was invalidated: the device was revoked, deleted or its key rotated.
+        pair.invalidated = true;
+      } else if (info.expires_at !== pair.pairing.expires_at) {
+        return; // a reply about the previous code, not the one on screen
+      } else if (info.claimed) {
+        pair.linked = true;
+      } else if (info.expired) {
+        pair.expired = true;
+      }
+      updatePairStatus();
+      updatePairActions();
+      updatePairExpiry();
+    } catch (error) {
+      /* keep waiting */
+    }
+  }
+
   function openPairing(device, pairing) {
     state.pair = {
       deviceId: device.id,
       device,
       pairing,
       revealed: null,
-      linked: device.status === "active",
+      linked: false,
+      expired: false,
+      deleted: false,
+      busy: false,
+      invalidated: false,
     };
-    setModalContent(pairModalContent());
-    $("#modal-card").className = "modal modal-qr";
-    showOverlay("#modal-root");
-    if (state.pairTimer) clearInterval(state.pairTimer);
-    state.pairTimer = setInterval(async () => {
-      if (!state.pair) return;
-      try {
-        const payload = await api("/api/admin/devices");
-        state.devices = payload.devices;
-        const current = state.devices.find((item) => item.id === state.pair.deviceId);
-        if (current) {
-          state.pair.device = current;
-          if (current.status === "active") state.pair.linked = true;
-        }
-        updatePairStatus();
-        updatePairActions();
-      } catch (error) {
-        /* keep waiting */
-      }
-    }, 3000);
-    state.modalCleanup = () => {
-      if (state.pairTimer) {
-        clearInterval(state.pairTimer);
-        state.pairTimer = null;
-      }
-      state.pair = null;
-    };
+    openModal(pairModalContent());
+    startPairTimers();
+  }
+
+  function startPairTimers() {
+    stopPairTimers();
+    state.pairTimer = setInterval(pollPairingState, 3000);
+    state.pairClock = setInterval(updatePairExpiry, 1000);
+  }
+
+  // Loopback addresses and bare hostnames cannot be reached from a phone.
+  function unreachablePairHost(urlString) {
+    let host = "";
+    try {
+      host = new URL(urlString).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    } catch (error) {
+      return "";
+    }
+    if (host === "localhost" || host.endsWith(".localhost")) return host;
+    if (host === "::1" || host === "::" || host === "0:0:0:0:0:0:0:1" || host === "0.0.0.0" || /^127\./.test(host)) return host;
+    if (host.includes(":") || /^\d+\.\d+\.\d+\.\d+$/.test(host)) return "";
+    return host.includes(".") ? "" : host;
   }
 
   function pairModalContent() {
     const pair = state.pair;
     const device = pair.device;
-    const base = window.location.origin;
-    const qr = h("div", { class: "qr-card", html: pair.pairing.qr_svg });
+    const qr = h("div", { class: "qr-card", id: "pair-qr", html: pair.pairing.qr_svg });
+    // The server's SVG has a fixed width/height and no viewBox, so CSS sizing would only
+    // grow the empty canvas around a small code. A viewBox lets it fill the card.
+    const qrSvg = qr.querySelector("svg");
+    if (qrSvg && !qrSvg.getAttribute("viewBox") && qrSvg.getAttribute("width") && qrSvg.getAttribute("height")) {
+      qrSvg.setAttribute("viewBox", `0 0 ${qrSvg.getAttribute("width")} ${qrSvg.getAttribute("height")}`);
+    }
     const urlBox = h("div", { class: "copy-box" }, h("code", { text: pair.pairing.url }), h("button", { class: "icon-btn", type: "button", "aria-label": "Copy pairing link", onclick: () => copyText(pair.pairing.url, "Pairing link copied") }, icon("copy")));
-    const status = h("div", { class: "pair-status", id: "pair-status" });
+    const status = h("div", { class: "pair-status", id: "pair-status", role: "status" });
+    const expiry = h("p", { class: "pair-expiry", id: "pair-expiry" });
     const actions = h("div", { class: "pair-actions", id: "pair-actions" });
     const reveal = h("div", { id: "pair-reveal" });
+    const badHost = unreachablePairHost(pair.pairing.url);
+    let warning = null;
+    if (badHost) {
+      let shown = badHost;
+      try {
+        shown = new URL(pair.pairing.url).host;
+      } catch (error) {
+        /* keep the hostname */
+      }
+      const settings = h("a", { href: "#/settings", class: "link" }, "Open Settings");
+      settings.addEventListener("click", closeModal);
+      warning = h(
+        "div",
+        { class: "insecure-note pair-warning", role: "alert" },
+        icon("alert"),
+        h(
+          "div",
+          {},
+          h("strong", { text: `This link points at ${shown}` }),
+          h("span", { text: "Set the Public URL in Settings → Address so phones can reach it. " }),
+          settings
+        )
+      );
+    }
     const body = [
       h("p", { class: "modal-intro", text: `Scan this code with ${device.display_name}, or open the link on the device you are pairing. Codes last 15 minutes and work once.` }),
+      warning,
       h("div", { class: "qr-wrap" }, qr),
       urlBox,
+      expiry,
       status,
       actions,
       reveal,
     ];
     const close = h("button", { class: "btn btn-secondary", type: "button" }, "Close");
     close.addEventListener("click", closeModal);
-    const content = { title: `Pair ${device.display_name}`, body, footer: [close], className: "modal-qr" };
     setTimeout(() => {
       updatePairStatus();
       updatePairActions();
+      updatePairExpiry();
     }, 0);
-    return content;
+    return { title: `Pair ${device.display_name}`, body, footer: [close], className: "modal-qr" };
+  }
+
+  const PAIRING_TTL_MS = 15 * 60 * 1000;
+
+  function pairRemainingMs() {
+    const expires = Date.parse(state.pair.pairing.expires_at);
+    // Capped at the code lifetime: the Date header only has whole-second resolution.
+    return Number.isNaN(expires) ? Infinity : Math.min(PAIRING_TTL_MS, expires - serverNow());
+  }
+
+  function formatCountdown(ms) {
+    const total = Math.max(0, Math.ceil(ms / 1000));
+    return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+  }
+
+  function updatePairExpiry() {
+    const node = $("#pair-expiry");
+    if (!node || !state.pair) return;
+    const pair = state.pair;
+    const remaining = pairRemainingMs();
+    const finished = pair.linked || Boolean(pair.revealed);
+    if (remaining <= 0 && !finished && !pair.expired) {
+      pair.expired = true;
+      updatePairStatus();
+      updatePairActions();
+    }
+    node.hidden = finished || !Number.isFinite(remaining);
+    node.textContent = pair.expired || remaining <= 0 ? "This code has expired." : `Code expires in ${formatCountdown(remaining)}`;
+    node.classList.toggle("is-soon", remaining > 0 && remaining < 60000);
+    const qr = $("#pair-qr");
+    if (qr) qr.classList.toggle("is-expired", pair.expired || finished);
   }
 
   function updatePairStatus() {
@@ -1516,12 +2520,21 @@
     if (pair.revealed) {
       status.className = "pair-status linked";
       status.replaceChildren(icon("check"), h("span", { text: "Device linked. The key is shown below — copy it now." }));
-    } else if (pair.linked || pair.device.status === "active") {
+    } else if (pair.linked) {
       status.className = "pair-status linked";
-      status.replaceChildren(icon("check"), h("span", { text: "Device linked. The key was shown on the device; re-pair to show a key here." }));
+      status.replaceChildren(icon("check"), h("span", { text: "Device linked — the key was shown on the device. Use New code to pair it again." }));
+    } else if (pair.deleted) {
+      status.className = "pair-status expired";
+      status.replaceChildren(icon("alert"), h("span", { text: "This device was deleted, so the code no longer works." }));
+    } else if (pair.invalidated) {
+      status.className = "pair-status expired";
+      status.replaceChildren(icon("alert"), h("span", { text: "This code is no longer valid: the device was revoked or its key was rotated. Create a new one." }));
+    } else if (pair.expired) {
+      status.className = "pair-status expired";
+      status.replaceChildren(icon("alert"), h("span", { text: "This code expired before anyone used it. Create a new one." }));
     } else {
       status.className = "pair-status";
-      status.replaceChildren(h("span", { class: "spinner" }), h("span", { text: "Waiting for the device to scan…" }));
+      status.replaceChildren(h("span", { class: "spinner", "aria-hidden": "true" }), h("span", { text: "Waiting for the device to scan…" }));
     }
   }
 
@@ -1529,31 +2542,94 @@
     const actions = $("#pair-actions");
     if (!actions || !state.pair) return;
     const pair = state.pair;
+    const dead = pair.expired || pair.deleted || pair.invalidated;
+    const used = Boolean(pair.revealed) || pair.linked;
+    const hadFocus = actions.contains(document.activeElement) ? document.activeElement.id : "";
     actions.replaceChildren();
-    const claim = h("button", { class: "btn btn-primary", type: "button" }, icon("key"), "I’m on this device — show key here");
-    claim.disabled = Boolean(pair.revealed);
+    const claim = h("button", { class: "btn btn-primary", type: "button", id: "pair-claim" }, icon("key"), "I’m on this device — show key here");
+    claim.disabled = used || dead || pair.busy;
     claim.addEventListener("click", claimPairing);
     const open = h("a", { class: "btn btn-secondary", href: `/pair/${encodeURIComponent(pair.pairing.code)}`, target: "_blank", rel: "noopener noreferrer" }, icon("arrow"), "Open pairing page");
-    actions.append(claim, open);
+    if (used || dead) {
+      open.setAttribute("aria-disabled", "true");
+      open.tabIndex = -1;
+      open.classList.add("is-disabled");
+      open.removeAttribute("href");
+    }
+    const fresh = h("button", { class: "btn btn-secondary", type: "button", id: "pair-new-code" }, icon("refresh"), "New code");
+    // A new code replaces this dialog's content, which would drop a key that is only shown once.
+    fresh.disabled = Boolean(pair.revealed) || pair.busy || pair.deleted;
+    fresh.addEventListener("click", newPairingCode);
+    actions.append(claim, open, fresh);
+    if (hadFocus) {
+      const again = document.getElementById(hadFocus);
+      if (again && !again.disabled) again.focus({ preventScroll: true });
+    }
+  }
+
+  async function newPairingCode() {
+    const pair = state.pair;
+    if (!pair || pair.busy) return;
+    pair.busy = true;
+    updatePairActions();
+    try {
+      const payload = await api(`/api/admin/devices/${pair.deviceId}/pair`, { method: "POST" });
+      if (state.pair !== pair) return;
+      state.devices = state.devices.map((item) => (item.id === pair.deviceId ? { ...item, ...payload.device } : item));
+      pair.device = payload.device;
+      pair.pairing = payload.pairing;
+      pair.linked = false;
+      pair.expired = false;
+      pair.invalidated = false;
+      pair.revealed = null;
+      pair.busy = false;
+      setModalContent(pairModalContent());
+      toast("New pairing code created");
+      setTimeout(() => {
+        const target = document.getElementById("pair-new-code");
+        if (target) target.focus({ preventScroll: true });
+      }, 10);
+    } catch (error) {
+      toast(error.message, "error");
+      if (state.pair === pair) {
+        pair.busy = false;
+        updatePairActions();
+      }
+    }
   }
 
   async function claimPairing() {
-    if (!state.pair) return;
-    const button = $("#pair-actions button");
-    if (button) button.disabled = true;
+    const pair = state.pair;
+    if (!pair || pair.busy) return;
+    pair.busy = true;
+    updatePairActions();
     try {
-      const payload = await api(`/pair/${encodeURIComponent(state.pair.pairing.code)}?format=json`, { method: "POST" });
-      state.pair.revealed = payload;
-      state.pair.linked = true;
+      const payload = await api(`/pair/${encodeURIComponent(pair.pairing.code)}?format=json`, { method: "POST" });
+      if (state.pair !== pair) return;
+      pair.revealed = payload;
+      pair.linked = true;
+      pair.busy = false;
+      state.modalSticky = true;
       toast("Device linked");
       updatePairStatus();
       updatePairActions();
+      updatePairExpiry();
       const reveal = $("#pair-reveal");
-      if (reveal) replace(reveal, revealPanel(payload));
+      if (reveal) {
+        replace(reveal, revealPanel(payload));
+        const copyKey = $(".reveal .copy-box button", reveal);
+        if (copyKey) copyKey.focus({ preventScroll: true });
+      }
       refreshAfterMutation();
     } catch (error) {
       toast(error.message, "error");
-      if (button) button.disabled = false;
+      if (state.pair === pair) {
+        pair.busy = false;
+        if (error.status === 410 || error.status === 404) pair.expired = true;
+        updatePairStatus();
+        updatePairActions();
+        updatePairExpiry();
+      }
     }
   }
 
@@ -1562,6 +2638,26 @@
       "ol",
       { class: "steps" },
       ...steps.map((step) => h("li", {}, richFragment(step)))
+    );
+  }
+
+  // Optional extras under a guide's basic steps, one collapsed section each.
+  function addonList(addons) {
+    if (!addons || !addons.length) return null;
+    return h(
+      "div",
+      { class: "guide-addons" },
+      h("h4", { class: "addons-title", text: "Add more (optional)" }),
+      h("p", { class: "field-note", text: "The steps above are a complete shortcut. Each extra below is independent: open the ones you want." }),
+      ...addons.map((addon) =>
+        h(
+          "details",
+          { class: "details addon" },
+          h("summary", {}, richFragment(addon.title)),
+          addon.summary ? h("p", { class: "field-note addon-summary" }, richFragment(addon.summary)) : null,
+          stepList(addon.steps)
+        )
+      )
     );
   }
 
@@ -1581,7 +2677,7 @@
     return fragment;
   }
 
-  function revealPanel(payload) {
+  function revealPanel(payload, { heading = "API key — shown once", note = "This key will not be shown again. The setup page on the paired device walks through the client steps." } = {}) {
     const setup = payload.setup;
     const keyBox = h(
       "div",
@@ -1592,12 +2688,161 @@
     const panel = h(
       "div",
       { class: "reveal" },
-      h("h3", { text: "API key — shown once" }),
+      h("h3", { text: heading }),
       keyBox,
-      h("p", { class: "reveal-note", text: "This key will not be shown again. The setup page on the paired device walks through the client steps." }),
-      h("details", { class: "guide", style: "margin-top:12px" }, h("summary", {}, h("h3", { text: setup.guide.title }), h("span", { class: "chev" }, icon("chevron"))), h("div", { class: "guide-body" }, stepList(setup.guide.steps)))
+      h("p", { class: "reveal-note", text: note })
     );
+    if (setup && setup.guide) {
+      panel.append(
+        h("details", { class: "guide", style: "margin-top:12px" }, h("summary", {}, h("h3", { text: setup.guide.title }), h("span", { class: "chev" }, icon("chevron"))), h("div", { class: "guide-body" }, stepList(setup.guide.steps), addonList(setup.guide.addons)))
+      );
+    }
     return panel;
+  }
+
+  /* ---------------------------------------------------------------- background jobs */
+
+  const JOB_ACTIVE = new Set(["queued", "running"]);
+  let jobsKey = "";
+
+  async function loadJobs() {
+    try {
+      const payload = await api("/api/admin/jobs");
+      state.jobs = payload.jobs || [];
+    } catch (error) {
+      return;
+    }
+    renderJobs();
+    scheduleJobPoll();
+    if (state.record && state.record.mode === "file" && state.record.jobId) updateRecordUI();
+  }
+
+  // While a job runs, refresh every 2 s; otherwise the 10 s live refresh is enough.
+  function scheduleJobPoll() {
+    clearTimeout(state.jobsTimer);
+    state.jobsTimer = null;
+    if (!state.authenticated || !state.jobs.some((job) => JOB_ACTIVE.has(job.status))) return;
+    state.jobsTimer = setTimeout(async () => {
+      const wasActive = new Set(state.jobs.filter((job) => JOB_ACTIVE.has(job.status)).map((job) => job.id));
+      await loadJobs();
+      if (state.jobs.some((job) => wasActive.has(job.id) && job.status === "done")) {
+        toast("Background transcription finished");
+        refreshAfterMutation();
+      }
+    }, 2000);
+  }
+
+  function jobStatusText(job) {
+    if (job.status === "queued") return job.queue_position ? `Queued · #${job.queue_position}` : "Queued";
+    if (job.status === "running") {
+      if (job.duration && job.processed_seconds) return `${formatAudioTime(job.processed_seconds)} of ${formatAudioTime(job.duration)}`;
+      return "Transcribing…";
+    }
+    if (job.status === "done") return `Done · ${formatDuration(job.duration)}`;
+    if (job.status === "cancelled") return "Cancelled";
+    return job.error || "Failed";
+  }
+
+  function jobRow(job) {
+    const progress = job.status === "done" ? 1 : job.progress || 0;
+    const actions = [];
+    if (JOB_ACTIVE.has(job.status)) {
+      const cancel = h("button", { class: "btn btn-secondary btn-sm", type: "button" }, "Cancel");
+      cancel.addEventListener("click", async () => {
+        try {
+          await api(`/api/admin/jobs/${job.id}`, { method: "DELETE" });
+          loadJobs();
+        } catch (error) {
+          toast(error.message, "error");
+        }
+      });
+      actions.push(cancel);
+    } else {
+      if (job.status === "done") {
+        if (job.transcription_id) {
+          const open = h("button", { class: "btn btn-secondary btn-sm", type: "button" }, "Open");
+          open.addEventListener("click", () => openEntry(job.transcription_id));
+          actions.push(open);
+        }
+        const menu = h(
+          "details",
+          { class: "menu" },
+          h("summary", { class: "btn btn-secondary btn-sm", "aria-label": "Download" }, icon("download")),
+          h(
+            "div",
+            { class: "menu-list", role: "menu" },
+            ...[
+              ["text", "Text (.txt)", "txt"],
+              ["srt", "Subtitles (.srt)", "srt"],
+              ["vtt", "WebVTT (.vtt)", "vtt"],
+              ["verbose_json", "Segments (.json)", "json"],
+            ].map(([format, label, ext]) =>
+              h("a", {
+                role: "menuitem",
+                href: `/api/admin/jobs/${job.id}/result?response_format=${format}`,
+                download: `${(job.filename || "transcript").replace(/\.[^.]+$/, "")}.${ext}`,
+                text: label,
+              })
+            )
+          )
+        );
+        actions.push(menu);
+      }
+      const remove = h("button", { class: "icon-btn", type: "button", "aria-label": "Remove from list", title: "Remove from list" }, icon("x"));
+      remove.addEventListener("click", async () => {
+        try {
+          await api(`/api/admin/jobs/${job.id}`, { method: "DELETE" });
+          loadJobs();
+        } catch (error) {
+          toast(error.message, "error");
+        }
+      });
+      actions.push(remove);
+    }
+    return h(
+      "div",
+      { class: `job-row status-${job.status}` },
+      h("span", { class: "job-icon" }, icon(job.status === "failed" ? "alert" : job.status === "done" ? "check" : "file")),
+      h(
+        "div",
+        { class: "job-main" },
+        h(
+          "div",
+          { class: "job-line" },
+          h("strong", { class: "job-name", text: job.filename || "Recording" }),
+          h("span", { class: "muted", text: `${job.device.name || "Deleted device"} · ${relativeTime(job.created_at)}` })
+        ),
+        JOB_ACTIVE.has(job.status) || job.status === "done"
+          ? h("div", { class: "progress job-progress" }, h("div", { class: "progress-bar", style: `width:${Math.round(progress * 100)}%` }))
+          : null,
+        h("span", { class: "job-status" + (job.status === "failed" ? " error" : ""), text: jobStatusText(job) })
+      ),
+      h("div", { class: "job-actions" }, ...actions)
+    );
+  }
+
+  function renderJobs() {
+    const panel = $("#jobs-panel");
+    if (!panel) return;
+    const jobs = state.jobs.slice(0, 8);
+    panel.hidden = !jobs.length;
+    const key = JSON.stringify(jobs.map((job) => [job.id, job.status, job.progress, job.queue_position]));
+    if (key === jobsKey) return;
+    jobsKey = key;
+    const active = state.jobs.filter((job) => JOB_ACTIVE.has(job.status)).length;
+    $("#jobs-summary").textContent = active ? `${active} in progress · dictation keeps its own lane` : "Long recordings run here without holding up dictation.";
+    replace($("#job-list"), ...jobs.map(jobRow));
+  }
+
+  async function queueJob(file) {
+    const form = new FormData();
+    form.append("file", file, file.name || "recording");
+    const job = await api("/api/admin/jobs", { method: "POST", form, timeout: API_LONG_TIMEOUT_MS * 5 });
+    state.jobs = [job, ...state.jobs.filter((item) => item.id !== job.id)];
+    jobsKey = "";
+    renderJobs();
+    scheduleJobPoll();
+    return job;
   }
 
   /* ---------------------------------------------------------------- record modal */
@@ -1606,11 +2851,28 @@
     return Boolean(window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
   }
 
-  function openRecordModal() {
+  function liveSupported() {
+    return recordSupported() && "AudioWorkletNode" in window && "WebSocket" in window;
+  }
+
+  const RECORD_MODE_KEY = "whub-record-mode";
+
+  function openRecordModal(initialMode) {
     if (window.isSecureContext && !recordSupported()) {
       toast("This browser cannot record audio.", "error");
     }
+    const stored = (() => {
+      try {
+        return localStorage.getItem(RECORD_MODE_KEY);
+      } catch (error) {
+        return null;
+      }
+    })();
+    let mode = typeof initialMode === "string" ? initialMode : stored || (liveSupported() ? "live" : "record");
+    if (mode === "live" && !liveSupported()) mode = recordSupported() ? "record" : "file";
+    if (mode === "record" && !recordSupported()) mode = "file";
     const record = {
+      mode,
       status: "idle",
       cancelled: false,
       chunks: [],
@@ -1621,11 +2883,14 @@
       levelRaf: null,
       audioContext: null,
       result: null,
+      pending: null,
       error: "",
+      live: null,
+      jobId: null,
       refs: {},
     };
     state.record = record;
-    const wrapper = h("div", {});
+    const wrapper = h("div", { class: "record-wrap" });
     const supported = recordSupported();
     if (!supported) {
       wrapper.append(
@@ -1642,35 +2907,63 @@
               {
                 text: window.isSecureContext
                   ? "This browser does not expose MediaRecorder. Upload an audio file instead."
-                  : "Browsers block the microphone on plain-HTTP LAN addresses. Open the dashboard through its HTTPS URL, or upload an audio file below.",
+                  : "Browsers block the microphone on plain-HTTP LAN addresses. Open the dashboard through its HTTPS URL, or upload an audio file.",
               }
             )
           )
         )
       );
     }
+    const modes = segmented({
+      label: "Recording mode",
+      value: mode,
+      options: [
+        { id: "live", label: "Live", disabled: !liveSupported(), title: "Text appears while you speak" },
+        { id: "record", label: "Record & send", disabled: !supported, title: "Record, then transcribe the whole clip" },
+        { id: "file", label: "Upload file", title: "Transcribe a file in the background" },
+      ],
+      onChange: (next) => setRecordMode(next),
+    });
     const button = h("button", { class: "record-button", type: "button", "aria-label": "Start recording", disabled: supported ? null : true }, icon("mic"));
     const timer = h("div", { class: "record-time", text: "00:00" });
     const levels = h("div", { class: "levels", "aria-hidden": "true" }, ...Array.from({ length: 7 }, () => h("i")));
-    const hint = h("p", { class: "record-hint", text: supported ? "Tap the microphone, speak, then tap again to stop." : "Upload a recording to transcribe it." });
+    const hint = h("p", { class: "record-hint" });
     const stage = h("div", { class: "record-stage" }, button, timer, levels, hint);
-    const fileInput = h("input", { type: "file", accept: "audio/*", id: "record-file" });
-    const fileRow = h(
-      "div",
-      { class: "upload-row" },
+    const fileInput = h("input", { type: "file", accept: "audio/*,video/*", id: "record-file" });
+    const fileStage = h(
+      "label",
+      { class: "drop-zone", for: "record-file" },
       icon("upload"),
-      h("label", { class: "file-label", for: "record-file" }, "Upload an audio file", fileInput)
+      h("strong", { text: "Choose an audio or video file" }),
+      h("span", { class: "muted", text: "It runs as a background job, so long recordings are fine. You can close this window while it works." }),
+      fileInput
     );
-    const result = h("div", { id: "record-result", class: "record-result" });
-    wrapper.append(stage, fileRow, result);
-    record.refs = { button, timer, levels, hint, result, fileRow };
+    fileStage.addEventListener("dragover", (event) => {
+      event.preventDefault();
+      fileStage.classList.add("dragging");
+    });
+    fileStage.addEventListener("dragleave", () => fileStage.classList.remove("dragging"));
+    fileStage.addEventListener("drop", (event) => {
+      event.preventDefault();
+      fileStage.classList.remove("dragging");
+      const file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
+      if (file) submitFile(file);
+    });
+    const result = h("div", { id: "record-result", class: "record-result", "aria-live": "polite" });
+    wrapper.append(h("div", { class: "record-modes" }, modes), stage, fileStage, result);
+    record.refs = { button, timer, levels, hint, result, stage, fileStage, modes };
     button.addEventListener("click", () => {
-      if (record.status === "recording") stopRecording();
-      else if (record.status === "idle" || record.status === "done" || record.status === "error") beginRecording();
+      if (record.status === "recording") {
+        if (record.mode === "live") stopLive();
+        else stopRecording();
+      } else if (record.status === "idle" || record.status === "done" || record.status === "error") {
+        if (record.mode === "live") beginLive();
+        else beginRecording();
+      }
     });
     fileInput.addEventListener("change", () => {
       const file = fileInput.files && fileInput.files[0];
-      if (file) sendRecording(file, file.type || "audio/webm");
+      if (file) submitFile(file);
       fileInput.value = "";
     });
     const close = h("button", { class: "btn btn-secondary", type: "button" }, "Close");
@@ -1682,6 +2975,238 @@
       onClose: () => cleanupRecording(true),
     });
     updateRecordUI();
+  }
+
+  function setRecordMode(next) {
+    const record = state.record;
+    if (!record) return;
+    if (["starting", "recording", "sending", "finishing"].includes(record.status)) {
+      record.refs.modes.set(record.mode);
+      return;
+    }
+    record.mode = next;
+    record.status = "idle";
+    record.result = null;
+    record.pending = null;
+    record.error = "";
+    record.jobId = null;
+    try {
+      localStorage.setItem(RECORD_MODE_KEY, next);
+    } catch (error) {
+      /* private mode */
+    }
+    updateRecordUI();
+  }
+
+  async function submitFile(file) {
+    const record = state.record;
+    if (!record) return;
+    record.status = "sending";
+    record.error = "";
+    record.result = null;
+    updateRecordUI();
+    try {
+      const job = await queueJob(file);
+      if (state.record !== record) return;
+      record.jobId = job.id;
+      record.status = "idle";
+      toast("Queued — transcribing in the background");
+    } catch (error) {
+      record.status = "error";
+      record.error = error.message;
+    }
+    if (state.record === record) updateRecordUI();
+  }
+
+  /* Live: microphone → AudioWorklet (16-bit PCM) → WebSocket → partial + committed text. */
+
+  async function beginLive() {
+    const record = state.record;
+    if (!record || !liveSupported()) return;
+    record.status = "starting";
+    record.result = null;
+    record.error = "";
+    record.cancelled = false;
+    record.live = { committed: [], partial: "", ws: null, node: null, source: null, sink: null, done: null };
+    updateRecordUI();
+    const live = record.live;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+      if (record.cancelled) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      record.stream = stream;
+      // Ask the browser to resample to 16 kHz (it filters properly); fall back to the
+      // device rate and let the server resample when that is not possible.
+      let context;
+      let source;
+      try {
+        context = new AudioContext({ sampleRate: 16000 });
+        source = context.createMediaStreamSource(stream);
+      } catch (error) {
+        if (context) context.close().catch(() => {});
+        context = new AudioContext();
+        source = context.createMediaStreamSource(stream);
+      }
+      record.audioContext = context;
+      await context.audioWorklet.addModule("/static/pcm-worklet.js");
+      const node = new AudioWorkletNode(context, "pcm-capture");
+      const sink = context.createGain();
+      sink.gain.value = 0;
+      source.connect(node);
+      node.connect(sink);
+      sink.connect(context.destination);
+      Object.assign(live, { node, source, sink });
+      const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${protocol}//${location.host}/v1/realtime?sample_rate=${Math.round(context.sampleRate)}`);
+      ws.binaryType = "arraybuffer";
+      live.ws = ws;
+      await new Promise((resolve, reject) => {
+        ws.addEventListener("open", resolve, { once: true });
+        ws.addEventListener("error", () => reject(new Error("Could not open the live connection.")), { once: true });
+      });
+      ws.addEventListener("message", (event) => handleLiveEvent(record, event));
+      ws.addEventListener("close", () => {
+        if (state.record !== record || record.live !== live) return;
+        if (record.status === "recording" || record.status === "finishing") {
+          stopStream(record);
+          record.status = "error";
+          record.error = "The live connection closed. Whatever was already said is saved in History.";
+          updateRecordUI();
+        }
+      });
+      node.port.onmessage = (event) => {
+        if (ws.readyState === WebSocket.OPEN) ws.send(event.data);
+      };
+      record.status = "recording";
+      record.startedAt = Date.now();
+      record.timer = setInterval(() => {
+        const elapsed = Math.floor((Date.now() - record.startedAt) / 1000);
+        record.refs.timer.textContent = `${String(Math.floor(elapsed / 60)).padStart(2, "0")}:${String(elapsed % 60).padStart(2, "0")}`;
+      }, 250);
+      startLevels(record, stream);
+      updateRecordUI();
+    } catch (error) {
+      teardownLive(record);
+      stopStream(record);
+      record.status = "error";
+      record.error = error && error.name === "NotAllowedError" ? "Microphone permission was denied." : (error && error.message) || "Could not start live transcription.";
+      updateRecordUI();
+    }
+  }
+
+  function handleLiveEvent(record, event) {
+    let payload;
+    try {
+      payload = JSON.parse(event.data);
+    } catch (error) {
+      return;
+    }
+    const live = record.live;
+    if (!live || state.record !== record) return;
+    if (payload.type === "whub.partial") {
+      live.partial = payload.text || "";
+    } else if (payload.type === "conversation.item.input_audio_transcription.completed") {
+      if (payload.transcript) live.committed.push(payload.transcript);
+      live.partial = "";
+    } else if (payload.type === "whub.session.done") {
+      record.result = {
+        text: payload.text,
+        raw_text: payload.raw_text,
+        cleanup: payload.cleanup || {},
+        duration: payload.duration,
+        processing_ms: payload.processing_ms,
+        detected_language: "en",
+        task: "transcribe",
+        live: true,
+      };
+      record.status = "done";
+      teardownLive(record);
+      if (payload.text) toast("Live note saved");
+      else toast("No speech detected");
+      refreshAfterMutation();
+    } else if (payload.type === "error") {
+      const code = payload.error && payload.error.code;
+      if (code === "invalid_api_key" || code === "server_busy" || code === "invalid_sample_rate") {
+        record.status = "error";
+        record.error = (payload.error && payload.error.message) || "Live transcription is unavailable.";
+        teardownLive(record);
+        stopStream(record);
+      } else if (code !== "unknown_event") {
+        toast((payload.error && payload.error.message) || "Live transcription error", "error");
+      }
+    } else {
+      return;
+    }
+    renderLiveText(record);
+    if (payload.type === "whub.session.done" || payload.type === "error") updateRecordUI();
+  }
+
+  function stopLive() {
+    const record = state.record;
+    if (!record || !record.live) return;
+    const live = record.live;
+    // Stop the microphone first; the server then finalizes the last utterance.
+    if (live.node) live.node.port.onmessage = null;
+    stopStream(record);
+    record.status = "finishing";
+    updateRecordUI();
+    if (live.ws && live.ws.readyState === WebSocket.OPEN) {
+      live.ws.send(JSON.stringify({ type: "whub.finish" }));
+      live.done = setTimeout(() => {
+        if (state.record === record && record.status === "finishing") {
+          record.status = "error";
+          record.error = "The server did not finish in time. Check History for the note.";
+          teardownLive(record);
+          updateRecordUI();
+        }
+      }, 90000);
+    } else {
+      record.status = "error";
+      record.error = "The live connection was lost.";
+      updateRecordUI();
+    }
+  }
+
+  function teardownLive(record) {
+    const live = record && record.live;
+    if (!live) return;
+    if (live.done) clearTimeout(live.done);
+    if (live.node) {
+      live.node.port.onmessage = null;
+      try {
+        live.node.disconnect();
+      } catch (error) {
+        /* already disconnected */
+      }
+    }
+    if (live.ws && live.ws.readyState <= WebSocket.OPEN) {
+      try {
+        live.ws.close();
+      } catch (error) {
+        /* closing */
+      }
+    }
+    live.ws = null;
+    live.node = null;
+  }
+
+  function renderLiveText(record) {
+    const box = record.refs.liveBox;
+    if (!box || !record.live) return;
+    const committed = record.live.committed.join(" ");
+    const partial = record.live.partial;
+    if (!committed && !partial) {
+      box.replaceChildren(h("span", { class: "muted", text: record.status === "finishing" ? "Finishing…" : "Start speaking — text appears here." }));
+      return;
+    }
+    replace(
+      box,
+      committed ? h("span", { class: "live-final", text: committed + (partial ? " " : "") }) : null,
+      partial ? h("span", { class: "live-partial", text: partial }) : null
+    );
+    box.scrollTop = box.scrollHeight;
   }
 
   function pickMimeType() {
@@ -1697,6 +3222,7 @@
     if (!record || !recordSupported()) return;
     record.status = "starting";
     record.result = null;
+    record.pending = null;
     record.error = "";
     record.cancelled = false;
     updateRecordUI();
@@ -1737,7 +3263,8 @@
 
   function startLevels(record, stream) {
     try {
-      record.audioContext = new (window.AudioContext || window.webkitAudioContext)();
+      // Live mode already has a capture context; reuse it instead of opening a second one.
+      record.audioContext = record.audioContext || new (window.AudioContext || window.webkitAudioContext)();
       const source = record.audioContext.createMediaStreamSource(stream);
       const analyser = record.audioContext.createAnalyser();
       analyser.fftSize = 128;
@@ -1804,6 +3331,8 @@
     const record = state.record;
     if (!record) return;
     record.cancelled = Boolean(cancelled);
+    // Closing mid-session is fine: the server stores what was already said.
+    teardownLive(record);
     if (record.recorder && record.recorder.state !== "inactive") {
       try {
         record.recorder.stop();
@@ -1820,13 +3349,16 @@
     if (!record || record.cancelled) return;
     record.status = "sending";
     record.result = null;
+    // Keep the audio until it is transcribed, so a failed upload can be retried.
+    record.pending = { blob, mime };
     updateRecordUI();
     const extension = String(mime).includes("mp4") ? "m4a" : String(mime).includes("ogg") ? "ogg" : String(mime).includes("wav") ? "wav" : "webm";
     const form = new FormData();
     form.append("file", blob, `recording.${extension}`);
     try {
-      const payload = await api("/api/admin/web-transcribe", { method: "POST", form });
+      const payload = await api("/api/admin/web-transcribe", { method: "POST", form, timeout: API_LONG_TIMEOUT_MS });
       record.result = payload;
+      record.pending = null;
       record.status = "done";
       toast(payload.text ? "Transcription ready" : "No speech detected");
       refreshAfterMutation();
@@ -1834,45 +3366,117 @@
       record.status = "error";
       record.error = error.message;
     }
+    if (state.record === record) updateRecordUI();
+  }
+
+  function retryRecording() {
+    const record = state.record;
+    if (!record || !record.pending) return;
+    sendRecording(record.pending.blob, record.pending.mime);
+  }
+
+  function discardRecording() {
+    const record = state.record;
+    if (!record) return;
+    record.pending = null;
+    record.error = "";
+    record.status = "idle";
     updateRecordUI();
   }
 
   function updateRecordUI() {
     const record = state.record;
     if (!record) return;
-    const { button, timer, levels, hint, result, fileRow } = record.refs;
+    const { button, timer, levels, hint, result, stage, fileStage, modes } = record.refs;
     if (!button) return;
+    const live = record.mode === "live";
+    const fileMode = record.mode === "file";
+    const busy = ["starting", "recording", "sending", "finishing"].includes(record.status);
+    modes.set(record.mode);
+    modes.querySelectorAll(".seg-btn").forEach((node, index) => {
+      const ids = ["live", "record", "file"];
+      const unsupported = (ids[index] === "live" && !liveSupported()) || (ids[index] === "record" && !recordSupported());
+      node.disabled = unsupported || (busy && ids[index] !== record.mode);
+    });
+    stage.hidden = fileMode;
+    fileStage.hidden = !fileMode || record.status === "sending";
     button.classList.toggle("recording", record.status === "recording");
-    const supported = recordSupported();
-    button.disabled = !supported || record.status === "sending" || record.status === "starting";
-    button.replaceChildren(icon(record.status === "recording" ? "stop" : "mic"));
-    button.setAttribute("aria-label", record.status === "recording" ? "Stop recording" : "Start recording");
+    button.classList.toggle("live-mode", live);
+    const supported = live ? liveSupported() : recordSupported();
+    button.disabled = !supported || record.status === "sending" || record.status === "starting" || record.status === "finishing";
+    button.replaceChildren(icon(record.status === "recording" ? "stop" : live ? "bolt" : "mic"));
+    button.setAttribute("aria-label", record.status === "recording" ? "Stop" : live ? "Start live transcription" : "Start recording");
     levels.style.visibility = record.status === "recording" ? "visible" : "hidden";
     if (record.status === "idle") timer.textContent = "00:00";
-    fileRow.style.display = record.status === "recording" || record.status === "sending" ? "none" : "";
-    if (record.status === "recording") hint.textContent = "Recording… tap to stop.";
+    if (record.status === "recording") hint.textContent = live ? "Listening… pause between sentences. Tap to finish." : "Recording… tap to stop.";
     else if (record.status === "starting") hint.textContent = "Opening the microphone…";
-    else if (record.status === "sending") hint.textContent = "Transcribing…";
-    else if (record.status === "done") hint.textContent = "Done. Record again or upload a file.";
-    else if (record.status === "error") hint.textContent = "Something went wrong. Try again.";
+    else if (record.status === "sending") hint.textContent = fileMode ? "Uploading…" : "Transcribing…";
+    else if (record.status === "finishing") hint.textContent = "Finishing the last sentence…";
+    else if (record.status === "done") hint.textContent = live ? "Saved. Tap to start another live note." : "Done. Record again or upload a file.";
+    else if (record.status === "error") hint.textContent = record.pending ? "Your recording is kept. Retry it or discard it." : "Something went wrong. Try again.";
+    else if (live) hint.textContent = "Tap and speak — the text appears as you talk.";
     else hint.textContent = supported ? "Tap the microphone, speak, then tap again to stop." : "Upload a recording to transcribe it.";
 
     replace(result);
+    record.refs.liveBox = null;
+    if (live && (record.status === "recording" || record.status === "finishing" || (record.status === "starting" && record.live))) {
+      const box = h("div", { class: "live-transcript", role: "log", "aria-label": "Live transcript" });
+      record.refs.liveBox = box;
+      result.append(h("p", { class: "eyebrow", text: "Live" }), box);
+      renderLiveText(record);
+      return;
+    }
+    if (fileMode && record.jobId) {
+      const job = state.jobs.find((item) => item.id === record.jobId);
+      if (job) {
+        result.append(jobRow(job));
+        if (job.status === "done" && job.text) {
+          const copy = h("button", { class: "btn btn-secondary btn-sm", type: "button" }, icon("copy"), "Copy");
+          copy.addEventListener("click", () => copyText(job.text));
+          result.append(
+            h("div", { class: "record-result-text", text: job.text }),
+            h("div", { class: "record-result-meta" }, h("span", { text: `${formatDuration(job.duration)} of audio` }), copy)
+          );
+        }
+      }
+      return;
+    }
     if (record.status === "sending") {
-      result.append(h("div", { class: "pair-status", style: "margin-top:14px" }, h("span", { class: "spinner" }), h("span", { text: "Sending audio to Whisper Hub…" })));
+      result.append(h("div", { class: "pair-status", style: "margin-top:14px" }, h("span", { class: "spinner" }), h("span", { text: fileMode ? "Uploading the file…" : "Sending audio to Whisper Hub…" })));
     } else if (record.status === "error") {
-      result.append(h("div", { class: "insecure-note" }, icon("alert"), h("div", {}, h("strong", { text: "Could not transcribe" }), h("span", { text: record.error }))));
+      const note = h("div", { class: "insecure-note", role: "alert" }, icon("alert"), h("div", {}, h("strong", { text: "Could not transcribe" }), h("span", { text: record.error })));
+      result.append(note);
+      if (record.pending) {
+        const retry = h("button", { class: "btn btn-primary btn-sm", type: "button" }, icon("refresh"), "Retry");
+        retry.addEventListener("click", retryRecording);
+        const discard = h("button", { class: "btn btn-secondary btn-sm", type: "button" }, "Discard recording");
+        discard.addEventListener("click", discardRecording);
+        result.append(h("div", { class: "record-retry" }, retry, discard));
+      }
     } else if (record.result) {
       const item = record.result;
+      const cleanup = item.cleanup || {};
+      const noSpeech = "Whisper heard no speech in that recording.";
+      const textNode = h("div", { class: "record-result-text", text: item.text || noSpeech });
+      const toggle = cleanupToggle({ text: item.text, raw_text: item.raw_text, cleanup }, () => {
+        textNode.textContent = toggle.text() || noSpeech;
+      });
+      if (toggle) textNode.textContent = toggle.text() || noSpeech;
       const copy = h("button", { class: "btn btn-secondary btn-sm", type: "button" }, icon("copy"), "Copy");
-      copy.addEventListener("click", () => copyText(item.text));
-      result.append(
+      copy.addEventListener("click", () => {
+        const original = toggle && toggle.view() === "original";
+        copyText(toggle ? toggle.text() : item.text, original ? "Original text copied" : "Copied");
+      });
+      // replace() (not the native append) so a missing toggle/badge is skipped, not printed.
+      replace(
+        result,
         h("p", { class: "eyebrow", text: item.text ? "Result" : "No speech" }),
-        h("div", { class: "record-result-text", text: item.text || "Whisper heard no speech in that recording." }),
+        toggle ? toggle.bar : cleanupBadge(cleanup) ? h("div", { class: "cleanup-bar" }, cleanupBadge(cleanup)) : null,
+        textNode,
         h(
           "div",
           { class: "record-result-meta" },
-          h("span", { text: `${languageSummary(item)} · ${formatDuration(item.duration)} · ${formatMs(item.processing_ms)}` }),
+          h("span", { text: `${item.live ? "Live" : languageSummary(item)} · ${formatDuration(item.duration)} · ${formatMs(item.processing_ms)}` }),
           copy
         )
       );
@@ -1881,13 +3485,10 @@
 
   /* ---------------------------------------------------------------- setup */
 
+  // Throws on failure: showView renders the inline error + Retry.
   async function loadSetup() {
-    try {
-      state.setup = await api("/api/admin/setup");
-      renderSetup();
-    } catch (error) {
-      if (error.status !== 401) toast(error.message, "error");
-    }
+    state.setup = await api("/api/admin/setup");
+    renderSetup();
   }
 
   function renderSetup() {
@@ -1931,12 +3532,15 @@
             "div",
             { class: "guide-body" },
             stepList(guide.steps),
+            addonList(guide.addons),
+            guide.alternatives.length ? h("h4", { class: "addons-title alternatives-title", text: "Or use another app" }) : null,
             ...guide.alternatives.map((alternative) =>
               h(
                 "details",
                 { class: "details", style: "margin-top:12px" },
                 h("summary", { text: alternative.title }),
-                stepList(alternative.steps)
+                stepList(alternative.steps),
+                addonList(alternative.addons)
               )
             )
           )
@@ -1958,6 +3562,7 @@
 
   function showWizard(token, tokenValid) {
     state.authenticated = false;
+    hideBoot();
     $("#app-shell").hidden = true;
     $("#login-view").hidden = true;
     $("#setup-view").hidden = false;
@@ -2406,8 +4011,21 @@
         { name: "max_concurrency", label: "Max concurrent requests", type: "number", min: 1, max: 32 },
         { name: "model_idle_unload_seconds", label: "Idle unload (seconds, 0 = never)", type: "number", min: 0, step: 1 },
         { name: "max_upload_mb", label: "Max upload (MB)", type: "number", min: 1, max: 4096 },
+        { name: "max_audio_seconds", label: "Max audio length (minutes)", type: "minutes", min: 0, step: "any", note: "0 = no limit. Recordings longer than this are refused." },
         { name: "lang_confidence", label: "Language confidence threshold", type: "number", min: 0, max: 1, step: 0.05 },
         { name: "honor_client_language", label: "Honor the language sent by clients", type: "checkbox" },
+      ],
+    },
+    {
+      title: "Vocabulary",
+      fields: [
+        {
+          name: "default_vocabulary",
+          label: "Default vocabulary",
+          type: "textarea",
+          maxlength: 1000,
+          note: "Names, jargon and product terms Whisper should spell correctly. Used for every device that has no vocabulary of its own.",
+        },
       ],
     },
     {
@@ -2419,13 +4037,257 @@
     },
   ];
 
+  // Throws on failure: showView renders the inline error + Retry.
   async function loadSettings() {
+    state.settings = await api("/api/admin/settings");
+    renderSettings();
+    loadDestinations();
+  }
+
+  /* ---------------------------------------------------------------- forwarding */
+
+  const DESTINATION_KINDS = {
+    webhook: { label: "Webhook", icon: "link", blurb: "POST a JSON event to any URL (n8n, Home Assistant, Zapier, a script)." },
+    ntfy: { label: "ntfy push", icon: "bell", blurb: "A push notification on your phone through ntfy.sh or your own ntfy server." },
+    markdown: { label: "Markdown folder", icon: "folder", blurb: "Append to a daily note or write one file per note, e.g. in an Obsidian vault." },
+  };
+
+  async function loadDestinations() {
     try {
-      state.settings = await api("/api/admin/settings");
-      renderSettings();
+      const [payload, devices] = await Promise.all([api("/api/admin/destinations"), state.devices.length ? null : api("/api/admin/devices")]);
+      if (devices) state.devices = devices.devices;
+      state.destinations = payload.destinations;
     } catch (error) {
       if (error.status !== 401) toast(error.message, "error");
+      return;
     }
+    renderDestinations();
+  }
+
+  function destinationSummary(item) {
+    const config = item.config || {};
+    if (item.kind === "webhook") {
+      try {
+        return `${new URL(config.url).host}${config.secret ? " · signed" : ""}`;
+      } catch (error) {
+        return config.url || "";
+      }
+    }
+    if (item.kind === "ntfy") return `${(config.server || "").replace(/^https?:\/\//, "")} / ${config.topic}`;
+    return `${config.folder} · ${config.layout === "note" ? "one file per note" : "daily note"}${config.per_device ? " · folder per device" : ""}`;
+  }
+
+  function destinationScope(item) {
+    if (!item.device_ids) return "All devices";
+    const names = item.device_ids.map((id) => {
+      const device = state.devices.find((entry) => entry.id === id);
+      return device ? device.display_name : `#${id}`;
+    });
+    return names.join(", ");
+  }
+
+  function destinationStatus(item) {
+    if (!item.enabled) return h("span", { class: "dest-status muted", text: "Paused" });
+    if (item.last_status === "error") {
+      return h("span", { class: "dest-status error", title: item.last_error || "" }, icon("alert"), `Failed ${relativeTime(item.last_attempt_at)}: ${item.last_error || "error"}`);
+    }
+    if (item.last_status === "ok") return h("span", { class: "dest-status ok" }, icon("check"), `Delivered ${relativeTime(item.last_success_at)}`);
+    return h("span", { class: "dest-status muted", text: "Nothing sent yet" });
+  }
+
+  function renderDestinations() {
+    const list = $("#destination-list");
+    if (!list || !state.destinations) return;
+    if (!state.destinations.length) {
+      replace(
+        list,
+        emptyState({
+          iconName: "send",
+          title: "Nothing is forwarded",
+          message: "Transcripts stay on this server. Add a destination to push them to a webhook, your phone or a notes folder.",
+          action: { label: "Add destination", onClick: () => openDestinationForm(null) },
+        })
+      );
+      return;
+    }
+    replace(
+      list,
+      ...state.destinations.map((item) => {
+        const kind = DESTINATION_KINDS[item.kind] || { label: item.kind, icon: "send" };
+        const toggle = h("input", { type: "checkbox", checked: item.enabled ? true : null, "aria-label": `Enable ${item.name}` });
+        toggle.addEventListener("change", async () => {
+          try {
+            await api(`/api/admin/destinations/${item.id}`, { method: "PATCH", body: { enabled: toggle.checked } });
+            toast(toggle.checked ? "Forwarding resumed" : "Forwarding paused");
+            loadDestinations();
+          } catch (error) {
+            toggle.checked = !toggle.checked;
+            toast(error.message, "error");
+          }
+        });
+        const test = h("button", { class: "btn btn-secondary btn-sm", type: "button" }, icon("send"), "Test");
+        test.addEventListener("click", async () => {
+          test.disabled = true;
+          try {
+            const result = await api(`/api/admin/destinations/${item.id}/test`, { method: "POST", timeout: 30000 });
+            toast(result.ok ? "Test delivered" : `Test failed: ${result.error}`, result.ok ? "success" : "error");
+            loadDestinations();
+          } catch (error) {
+            toast(error.message, "error");
+          } finally {
+            test.disabled = false;
+          }
+        });
+        const edit = h("button", { class: "icon-btn", type: "button", "aria-label": `Edit ${item.name}`, title: "Edit" }, icon("edit"));
+        edit.addEventListener("click", () => openDestinationForm(item));
+        const remove = h("button", { class: "icon-btn", type: "button", "aria-label": `Delete ${item.name}`, title: "Delete" }, icon("trash"));
+        remove.addEventListener("click", async () => {
+          const ok = await confirmAction({ title: `Delete “${item.name}”?`, message: "Transcripts will no longer be forwarded there.", confirmLabel: "Delete", danger: true });
+          if (!ok) return;
+          try {
+            await api(`/api/admin/destinations/${item.id}`, { method: "DELETE" });
+            toast("Destination deleted");
+            loadDestinations();
+          } catch (error) {
+            toast(error.message, "error");
+          }
+        });
+        return h(
+          "div",
+          { class: "destination" + (item.enabled ? "" : " paused") },
+          h("span", { class: "dest-icon" }, icon(kind.icon)),
+          h(
+            "div",
+            { class: "dest-main" },
+            h("div", { class: "dest-line" }, h("strong", { text: item.name }), h("span", { class: "lang", text: kind.label })),
+            h("span", { class: "dest-summary", text: destinationSummary(item) }),
+            h("span", { class: "dest-scope muted" }, icon("devices"), destinationScope(item)),
+            destinationStatus(item)
+          ),
+          h("div", { class: "dest-actions" }, h("label", { class: "switch", title: item.enabled ? "Pause" : "Resume" }, toggle, h("span", { class: "switch-track", "aria-hidden": "true" })), test, edit, remove)
+        );
+      })
+    );
+  }
+
+  function openDestinationForm(existing) {
+    const item = existing || { name: "", kind: "webhook", enabled: true, config: {}, device_ids: null };
+    const config = { ...item.config };
+    const nameInput = h("input", { id: "dest-name", type: "text", maxlength: "80", value: item.name, placeholder: "e.g. Obsidian inbox", required: "required" });
+    const kindSelect = h("select", { id: "dest-kind" }, ...Object.entries(DESTINATION_KINDS).map(([kind, info]) => new Option(info.label, kind, false, kind === item.kind)));
+    const kindNote = h("p", { class: "field-note" });
+    const fields = h("div", { class: "dest-fields" });
+    const inputs = {};
+    const field = (id, label, control, note) =>
+      h("div", { class: "field" }, h("label", { for: id, text: label }), control, note ? h("p", { class: "field-note", text: note }) : null);
+
+    function renderKindFields() {
+      const kind = kindSelect.value;
+      kindNote.textContent = DESTINATION_KINDS[kind].blurb;
+      const same = kind === item.kind;
+      const value = (key, fallback = "") => (same && config[key] !== undefined ? config[key] : fallback);
+      for (const key of Object.keys(inputs)) delete inputs[key];
+      if (kind === "webhook") {
+        inputs.url = h("input", { id: "dest-url", type: "url", value: value("url"), placeholder: "https://n8n.lan/webhook/whisper", required: "required" });
+        inputs.secret = h("input", { id: "dest-secret", type: "password", value: value("secret"), placeholder: "optional", autocomplete: "new-password" });
+        replace(
+          fields,
+          field("dest-url", "URL", inputs.url, "Receives a POST with a JSON body: {event, transcription: {text, device, …}}."),
+          field("dest-secret", "Signing secret", inputs.secret, "Optional. Adds X-Whub-Signature: sha256=HMAC(secret, body) so the receiver can verify the sender.")
+        );
+      } else if (kind === "ntfy") {
+        inputs.server = h("input", { id: "dest-server", type: "url", value: value("server", "https://ntfy.sh"), placeholder: "https://ntfy.sh" });
+        inputs.topic = h("input", { id: "dest-topic", type: "text", value: value("topic"), placeholder: "my-voice-notes-7f3k", required: "required", maxlength: "64" });
+        inputs.token = h("input", { id: "dest-token", type: "password", value: value("token"), placeholder: "optional", autocomplete: "new-password" });
+        inputs.priority = h("select", { id: "dest-priority" }, ...[["1", "Min"], ["2", "Low"], ["3", "Default"], ["4", "High"], ["5", "Urgent"]].map(([v, l]) => new Option(l, v, false, String(value("priority", 3)) === v)));
+        replace(
+          fields,
+          field("dest-server", "Server", inputs.server),
+          field("dest-topic", "Topic", inputs.topic, "On ntfy.sh anyone who knows the topic can read it, so pick something hard to guess."),
+          field("dest-token", "Access token", inputs.token, "Only for protected topics."),
+          field("dest-priority", "Priority", inputs.priority)
+        );
+      } else {
+        inputs.folder = h("input", { id: "dest-folder", type: "text", value: value("folder"), placeholder: "/home/me/Obsidian/Inbox", required: "required", spellcheck: "false" });
+        inputs.layout = h("select", { id: "dest-layout" }, new Option("Daily note (append)", "daily", false, value("layout", "daily") === "daily"), new Option("One file per note", "note", false, value("layout") === "note"));
+        inputs.per_device = h("input", { id: "dest-per-device", type: "checkbox", checked: value("per_device", false) ? true : null });
+        replace(
+          fields,
+          field("dest-folder", "Folder on this server", inputs.folder, "An absolute path the hub can write to. In Docker, mount the folder into the container first."),
+          field("dest-layout", "Layout", inputs.layout),
+          h("label", { class: "checkbox" }, inputs.per_device, h("span", { text: "A subfolder per device" }))
+        );
+      }
+    }
+    kindSelect.addEventListener("change", renderKindFields);
+    renderKindFields();
+
+    const allRadio = h("input", { type: "radio", name: "dest-scope", value: "all", checked: item.device_ids ? null : true });
+    const someRadio = h("input", { type: "radio", name: "dest-scope", value: "some", checked: item.device_ids ? true : null });
+    const chosen = new Set(item.device_ids || []);
+    const deviceBoxes = state.devices
+      .filter((device) => !device.deleted)
+      .map((device) => {
+        const box = h("input", { type: "checkbox", value: String(device.id), checked: chosen.has(device.id) ? true : null });
+        return { device, box, label: h("label", { class: "checkbox device-check" }, box, icon(DEVICE_ICONS[device.kind] || "devices"), h("span", { text: device.display_name })) };
+      });
+    const deviceList = h("div", { class: "device-checks" }, ...deviceBoxes.map((entry) => entry.label));
+    const syncScope = () => {
+      deviceList.hidden = !someRadio.checked;
+    };
+    allRadio.addEventListener("change", syncScope);
+    someRadio.addEventListener("change", syncScope);
+    syncScope();
+    const error = h("p", { class: "form-error", role: "alert", hidden: true });
+    const form = h(
+      "form",
+      { id: "destination-form", class: "destination-form" },
+      field("dest-name", "Name", nameInput),
+      h("div", { class: "field" }, h("label", { for: "dest-kind", text: "Type" }), kindSelect, kindNote),
+      fields,
+      h(
+        "fieldset",
+        { class: "field scope-field" },
+        h("legend", { class: "field-label", text: "Devices" }),
+        h("label", { class: "checkbox" }, allRadio, h("span", { text: "Every device" })),
+        h("label", { class: "checkbox" }, someRadio, h("span", { text: "Only these devices" })),
+        deviceList
+      ),
+      error
+    );
+    const cancel = h("button", { class: "btn btn-secondary", type: "button" }, "Cancel");
+    cancel.addEventListener("click", closeModal);
+    const save = h("button", { class: "btn btn-primary", type: "submit", form: "destination-form" }, existing ? "Save changes" : "Add destination");
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      error.hidden = true;
+      const kind = kindSelect.value;
+      const configBody = {};
+      for (const [key, input] of Object.entries(inputs)) {
+        configBody[key] = input.type === "checkbox" ? input.checked : input.value.trim();
+      }
+      const body = {
+        name: nameInput.value.trim(),
+        kind,
+        config: configBody,
+        device_ids: someRadio.checked ? deviceBoxes.filter((entry) => entry.box.checked).map((entry) => entry.device.id) : null,
+      };
+      save.disabled = true;
+      try {
+        if (existing) await api(`/api/admin/destinations/${existing.id}`, { method: "PATCH", body });
+        else await api("/api/admin/destinations", { method: "POST", body });
+        closeModal();
+        toast(existing ? "Destination saved" : "Destination added");
+        loadDestinations();
+      } catch (failure) {
+        error.textContent = failure.message;
+        error.hidden = false;
+      } finally {
+        save.disabled = false;
+      }
+    });
+    openModal({ title: existing ? "Edit destination" : "Add a destination", body: form, footer: [cancel, save], className: "modal-wide" });
+    setTimeout(() => nameInput.focus(), 30);
   }
 
   function renderSettings() {
@@ -2465,11 +4327,16 @@
           input.value = values[field.name];
         } else if (field.type === "checkbox") {
           input = h("input", { id, type: "checkbox", checked: Boolean(values[field.name]) ? true : null });
+        } else if (field.type === "textarea") {
+          input = h("textarea", { id, rows: "3", maxlength: field.maxlength ? String(field.maxlength) : null, spellcheck: "false" }, String(values[field.name] ?? ""));
         } else {
+          // The server stores seconds; the form shows minutes. Four decimals round-trips
+          // every whole second exactly through Math.round(minutes * 60).
+          const shown = field.type === "minutes" ? String(Number((Number(values[field.name] || 0) / 60).toFixed(4))) : values[field.name] === "" ? "" : String(values[field.name]);
           input = h("input", {
             id,
-            type: field.type === "number" ? "number" : "url",
-            value: values[field.name] === "" ? "" : String(values[field.name]),
+            type: field.type === "number" || field.type === "minutes" ? "number" : "url",
+            value: shown,
             min: field.min,
             max: field.max,
             step: field.step,
@@ -2477,6 +4344,7 @@
           });
         }
         input.dataset.setting = field.name;
+        input.dataset.kind = field.type;
         if (isLocked) {
           input.disabled = true;
           input.setAttribute("aria-describedby", `${id}-locked`);
@@ -2556,6 +4424,8 @@
     replace($("#settings-fields"), ...containers);
     $("#settings-save-note").textContent = "";
     $("#settings-save").disabled = false;
+    $("#settings-error").hidden = true;
+    renderCleanupSection(settings);
 
     const envPassword = settings.password_from_env;
     $("#password-env-note").hidden = !envPassword;
@@ -2571,37 +4441,533 @@
     renderModelStatus(settings.model_status);
   }
 
+  /* ---------------------------------------------------------------- settings: text cleanup */
+
+  // Same masks and rules as the server (settings.py): secrets come back as the mask and
+  // re-posting the mask keeps the stored value.
+  const SECRET_MASK = "••••••";
+  const SENSITIVE_HEADER = /(authorization|api[-_]?key|token|secret|password|cookie)/i;
+  const MAX_CLEANUP_HEADERS = 20;
+  const MAX_CLEANUP_PROFILES = 10;
+  const CLEANUP_SAMPLE = "um so like the meeting is at three and uh we should probably move it";
+  let cleanupSample = CLEANUP_SAMPLE;
+
+  function cleanupField({ id, label, control, notes = [], wide = false }) {
+    return h("div", { class: "field" + (wide ? " field-wide" : "") }, h("label", { for: id, text: label }), control, ...notes);
+  }
+
+  function renderCleanupSection(settings) {
+    const values = settings.values;
+    const locked = settings.locked || {};
+    const defaults = settings.cleanup_defaults || {};
+    const baseUrls = defaults.base_urls || {};
+    const models = defaults.models || {};
+    const lockNote = (name) =>
+      locked[name] ? h("p", { class: "field-note env-lock", id: `setting-${name}-locked`, text: `set by ${locked[name]}` }) : null;
+    const lockProps = (name) => (locked[name] ? { disabled: true, "aria-describedby": `setting-${name}-locked` } : {});
+
+    const enabled = h("input", { id: "setting-cleanup_enabled", type: "checkbox", checked: values.cleanup_enabled ? true : null, ...lockProps("cleanup_enabled") });
+    const provider = h(
+      "select",
+      { id: "setting-cleanup_provider", ...lockProps("cleanup_provider") },
+      new Option("Local server (Ollama, llama.cpp, LM Studio)", "local"),
+      new Option("API provider (OpenAI-compatible)", "api")
+    );
+    provider.value = values.cleanup_provider === "api" ? "api" : "local";
+    const baseUrl = h("input", { id: "setting-cleanup_base_url", type: "url", value: values.cleanup_base_url || "", autocomplete: "off", spellcheck: "false", ...lockProps("cleanup_base_url") });
+    const model = h("input", { id: "setting-cleanup_model", type: "text", value: values.cleanup_model || "", maxlength: "200", autocomplete: "off", spellcheck: "false", ...lockProps("cleanup_model") });
+    const apiKey = h("input", { id: "setting-cleanup_api_key", type: "password", value: values.cleanup_api_key || "", maxlength: "500", autocomplete: "new-password", spellcheck: "false", ...lockProps("cleanup_api_key") });
+    const keyNote = h("p", { class: "field-note" });
+    const timeout = h("input", { id: "setting-cleanup_timeout_seconds", type: "number", min: "1", max: "120", step: "any", value: String(values.cleanup_timeout_seconds ?? 15), ...lockProps("cleanup_timeout_seconds") });
+    const thinking = h(
+      "select",
+      { id: "setting-cleanup_reasoning_effort", ...lockProps("cleanup_reasoning_effort") },
+      new Option("Off — answer straight away", "off"),
+      new Option("Model default — send nothing", "default"),
+      new Option("Low", "low"),
+      new Option("Medium", "medium"),
+      new Option("High — think harder", "high")
+    );
+    thinking.value = ["off", "default", "low", "medium", "high"].includes(values.cleanup_reasoning_effort) ? values.cleanup_reasoning_effort : "off";
+    const thinkingNote = h("p", { class: "field-note", text: "Sent as reasoning_effort. Reasoning models think unless told not to, which can add several seconds to every dictation, so Off asks them to answer straight away; filler removal rarely needs more. Model default sends nothing. If the endpoint rejects the field, the hub sends requests without it from then on." });
+    const prompt = h("textarea", { id: "setting-cleanup_prompt", rows: "6", maxlength: "4000", spellcheck: "true", ...lockProps("cleanup_prompt") }, values.cleanup_prompt || "");
+    const resetPrompt = h("button", { class: "btn btn-quiet btn-sm", type: "button", disabled: locked.cleanup_prompt ? true : null }, icon("refresh"), "Reset to default");
+    resetPrompt.addEventListener("click", () => {
+      if (defaults.prompt) prompt.value = defaults.prompt;
+      prompt.focus();
+    });
+    const badge = $("#cleanup-badge");
+
+    function syncKeyNote() {
+      keyNote.textContent =
+        apiKey.value === SECRET_MASK
+          ? "Saved — leave unchanged to keep it. Empty the field to remove it."
+          : "Sent as a Bearer token. Local servers usually need none.";
+      keyNote.classList.toggle("is-saved", apiKey.value === SECRET_MASK);
+    }
+    apiKey.addEventListener("input", syncKeyNote);
+    apiKey.addEventListener("focus", () => {
+      if (apiKey.value === SECRET_MASK) apiKey.select();
+    });
+    syncKeyNote();
+
+    function syncProviderPlaceholders() {
+      baseUrl.placeholder = baseUrls[provider.value] || "https://…";
+      model.placeholder = models[provider.value] || "model name";
+    }
+    // Switching provider only touches a field that is empty or still holds the other
+    // provider's default; anything the user typed stays.
+    function swapDefault(input, map, previous, next) {
+      if (input.disabled) return;
+      const current = input.value.trim().replace(/\/+$/, "");
+      if (current && current === String(map[previous] || "").replace(/\/+$/, "")) input.value = map[next] || "";
+    }
+    let lastProvider = provider.value;
+    provider.addEventListener("change", () => {
+      swapDefault(baseUrl, baseUrls, lastProvider, provider.value);
+      swapDefault(model, models, lastProvider, provider.value);
+      lastProvider = provider.value;
+      syncProviderPlaceholders();
+    });
+    syncProviderPlaceholders();
+
+    function syncBadge() {
+      if (!badge) return;
+      badge.textContent = enabled.checked ? "On" : "Off";
+      badge.className = "model-badge" + (enabled.checked ? " ready" : "");
+    }
+    enabled.addEventListener("change", syncBadge);
+    syncBadge();
+
+    /* custom headers */
+    const headerList = h("div", { class: "header-list" });
+    const headerEmpty = h("p", { class: "field-note", text: "No custom headers." });
+    const addHeader = h("button", { class: "btn btn-secondary btn-sm", type: "button", disabled: locked.cleanup_headers ? true : null }, icon("plus"), "Add header");
+    const headerRows = [];
+
+    function syncHeaderList() {
+      headerEmpty.hidden = headerRows.length > 0;
+      addHeader.disabled = Boolean(locked.cleanup_headers) || headerRows.length >= MAX_CLEANUP_HEADERS;
+    }
+
+    function addHeaderRow(item = { name: "", value: "" }, { focus = false } = {}) {
+      const originalName = item.name || "";
+      const nameInput = h("input", { type: "text", maxlength: "100", placeholder: "Header name", autocomplete: "off", spellcheck: "false", "aria-label": "Header name", disabled: locked.cleanup_headers ? true : null });
+      nameInput.value = originalName;
+      const valueInput = h("input", { type: "password", maxlength: "1024", placeholder: "Value", autocomplete: "new-password", spellcheck: "false", "aria-label": "Header value", disabled: locked.cleanup_headers ? true : null });
+      valueInput.value = item.value || "";
+      const hint = h("p", { class: "field-note header-hint" });
+      const remove = h("button", { class: "icon-btn danger", type: "button", disabled: locked.cleanup_headers ? true : null }, icon("trash"));
+      const row = h("div", { class: "header-row" }, h("div", { class: "header-inputs" }, nameInput, valueInput, remove), hint);
+      const record = { row, nameInput, valueInput };
+
+      function sync() {
+        const secret = SENSITIVE_HEADER.test(nameInput.value);
+        valueInput.type = secret ? "password" : "text";
+        valueInput.autocomplete = secret ? "new-password" : "off";
+        hint.textContent =
+          valueInput.value === SECRET_MASK
+            ? "Saved — leave unchanged to keep it."
+            : secret
+              ? "Looks like a secret: stored on the server and shown masked afterwards."
+              : "";
+        hint.hidden = !hint.textContent;
+        remove.setAttribute("aria-label", `Remove header ${nameInput.value.trim() || "row"}`);
+      }
+      nameInput.addEventListener("input", () => {
+        // A saved secret can only be kept under its own name; after a rename it must be re-entered.
+        if (valueInput.value === SECRET_MASK && nameInput.value.trim().toLowerCase() !== originalName.trim().toLowerCase()) {
+          valueInput.value = "";
+          valueInput.placeholder = "Enter the value again";
+        }
+        sync();
+      });
+      valueInput.addEventListener("input", sync);
+      valueInput.addEventListener("focus", () => {
+        if (valueInput.value === SECRET_MASK) valueInput.select();
+      });
+      remove.addEventListener("click", () => {
+        const index = headerRows.indexOf(record);
+        headerRows.splice(index, 1);
+        row.remove();
+        syncHeaderList();
+        const next = headerRows[Math.min(index, headerRows.length - 1)];
+        (next ? next.nameInput : addHeader).focus({ preventScroll: true });
+      });
+      headerRows.push(record);
+      headerList.append(row);
+      sync();
+      syncHeaderList();
+      if (focus) nameInput.focus();
+    }
+    for (const item of values.cleanup_headers || []) addHeaderRow(item);
+    addHeader.addEventListener("click", () => addHeaderRow({ name: "", value: "" }, { focus: true }));
+    syncHeaderList();
+
+    /* cleanup profiles: named prompts a request picks with cleanup_profile=<name> */
+    const profilesLocked = Boolean(locked.cleanup_profiles);
+    const profileList = h("div", { class: "profile-list" });
+    const profileEmpty = h("p", { class: "field-note", text: "No profiles. Every request uses the system prompt above." });
+    const addProfile = h("button", { class: "btn btn-secondary btn-sm", type: "button", disabled: profilesLocked ? true : null }, icon("plus"), "Add profile");
+    const restoreProfiles = h("button", { class: "btn btn-quiet btn-sm", type: "button", disabled: profilesLocked ? true : null }, icon("refresh"), "Restore built-in");
+    const profileRows = [];
+    const testProfile = h("select", { id: "cleanup-test-profile" });
+
+    function syncTestProfiles() {
+      const current = testProfile.value;
+      const names = profileRows.map((row) => row.nameInput.value.trim().toLowerCase()).filter(Boolean);
+      testProfile.replaceChildren(new Option("System prompt (default)", ""), ...names.map((name) => new Option(`Profile: ${name}`, name)));
+      testProfile.value = names.includes(current) ? current : "";
+    }
+
+    function syncProfileList() {
+      profileEmpty.hidden = profileRows.length > 0;
+      addProfile.disabled = profilesLocked || profileRows.length >= MAX_CLEANUP_PROFILES;
+      syncTestProfiles();
+    }
+
+    function addProfileRow(item = { name: "", prompt: "" }, { focus = false } = {}) {
+      const nameInput = h("input", { type: "text", maxlength: "32", placeholder: "Name, e.g. prompt", autocomplete: "off", spellcheck: "false", autocapitalize: "none", "aria-label": "Profile name", disabled: profilesLocked ? true : null });
+      nameInput.value = item.name || "";
+      const promptInput = h("textarea", { rows: "4", maxlength: "4000", spellcheck: "true", placeholder: "System prompt for this profile", "aria-label": "Profile prompt", disabled: profilesLocked ? true : null }, item.prompt || "");
+      const remove = h("button", { class: "icon-btn danger", type: "button", disabled: profilesLocked ? true : null }, icon("trash"));
+      const usage = h("p", { class: "field-note profile-usage" });
+      const row = h("div", { class: "profile-row" }, h("div", { class: "header-inputs" }, nameInput, remove), promptInput, usage);
+      const record = { row, nameInput, promptInput };
+
+      function sync() {
+        const name = nameInput.value.trim().toLowerCase();
+        usage.replaceChildren(...(name ? ["Use it with ", h("code", { text: `cleanup_profile=${name}` })] : []));
+        usage.hidden = !name;
+        remove.setAttribute("aria-label", `Remove profile ${name || "row"}`);
+      }
+      nameInput.addEventListener("input", () => {
+        sync();
+        syncTestProfiles();
+      });
+      remove.addEventListener("click", () => {
+        const index = profileRows.indexOf(record);
+        profileRows.splice(index, 1);
+        row.remove();
+        syncProfileList();
+        const next = profileRows[Math.min(index, profileRows.length - 1)];
+        (next ? next.nameInput : addProfile).focus({ preventScroll: true });
+      });
+      profileRows.push(record);
+      profileList.append(row);
+      sync();
+      syncProfileList();
+      if (focus) nameInput.focus();
+    }
+    for (const item of values.cleanup_profiles || []) addProfileRow(item);
+    addProfile.addEventListener("click", () => addProfileRow({ name: "", prompt: "" }, { focus: true }));
+    restoreProfiles.addEventListener("click", () => {
+      // Puts the built-in profiles back (replacing one of the same name), keeping the rest.
+      for (const builtin of defaults.profiles || []) {
+        const existing = profileRows.find((row) => row.nameInput.value.trim().toLowerCase() === builtin.name);
+        if (existing) {
+          existing.promptInput.value = builtin.prompt;
+        } else if (profileRows.length < MAX_CLEANUP_PROFILES) {
+          addProfileRow(builtin);
+        }
+      }
+      syncProfileList();
+    });
+    syncProfileList();
+
+    function collect({ skipLocked = false } = {}) {
+      const all = {
+        cleanup_enabled: enabled.checked,
+        cleanup_provider: provider.value,
+        cleanup_base_url: baseUrl.value.trim(),
+        cleanup_model: model.value.trim(),
+        // The mask means "keep what is saved"; an emptied field removes the key.
+        cleanup_api_key: apiKey.value === SECRET_MASK ? SECRET_MASK : apiKey.value.trim(),
+        cleanup_headers: headerRows
+          .map(({ nameInput, valueInput }) => ({ name: nameInput.value.trim(), value: valueInput.value }))
+          .filter((header) => header.name || header.value),
+        cleanup_reasoning_effort: thinking.value,
+        cleanup_prompt: prompt.value.trim(),
+        cleanup_profiles: profileRows
+          .map(({ nameInput, promptInput }) => ({ name: nameInput.value.trim().toLowerCase(), prompt: promptInput.value.trim() }))
+          .filter((profile) => profile.name || profile.prompt),
+      };
+      // An emptied timeout means "leave unchanged".
+      if (timeout.value.trim() !== "") all.cleanup_timeout_seconds = Number(timeout.value);
+      if (skipLocked) for (const name of Object.keys(all)) if (locked[name]) delete all[name];
+      return all;
+    }
+
+    /* test cleanup */
+    const sample = h("textarea", { id: "cleanup-test-text", rows: "3", maxlength: "2000", spellcheck: "false" }, cleanupSample);
+    sample.addEventListener("input", () => {
+      cleanupSample = sample.value;
+    });
+    const testButton = h("button", { class: "btn btn-secondary", type: "button" }, icon("sparkles"), "Test cleanup");
+    const testResult = h("div", { class: "cleanup-result", id: "cleanup-test-result", "aria-live": "polite" });
+
+    function renderTestError(message) {
+      testResult.replaceChildren(h("p", { class: "form-error", role: "alert", text: message }));
+    }
+
+    // Word-level diff (longest common subsequence) between the sample and the result:
+    // [{type: "same" | "added" | "removed", text}]. Whitespace is its own token so the
+    // pieces join back into the exact original strings.
+    function wordDiff(before, after) {
+      const tokenize = (value) => String(value || "").match(/\s+|[^\s]+/g) || [];
+      const a = tokenize(before);
+      const b = tokenize(after);
+      let start = 0;
+      while (start < a.length && start < b.length && a[start] === b[start]) start += 1;
+      let endA = a.length;
+      let endB = b.length;
+      while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+        endA -= 1;
+        endB -= 1;
+      }
+      const midA = a.slice(start, endA);
+      const midB = b.slice(start, endB);
+      const width = midB.length + 1;
+      const table = new Uint32Array((midA.length + 1) * width);
+      for (let i = midA.length - 1; i >= 0; i -= 1) {
+        for (let j = midB.length - 1; j >= 0; j -= 1) {
+          table[i * width + j] = midA[i] === midB[j] ? table[(i + 1) * width + j + 1] + 1 : Math.max(table[(i + 1) * width + j], table[i * width + j + 1]);
+        }
+      }
+      const out = a.slice(0, start).map((text) => ({ type: "same", text }));
+      let i = 0;
+      let j = 0;
+      while (i < midA.length && j < midB.length) {
+        if (midA[i] === midB[j]) {
+          out.push({ type: "same", text: midA[i] });
+          i += 1;
+          j += 1;
+        } else if (table[(i + 1) * width + j] >= table[i * width + j + 1]) {
+          out.push({ type: "removed", text: midA[i] });
+          i += 1;
+        } else {
+          out.push({ type: "added", text: midB[j] });
+          j += 1;
+        }
+      }
+      while (i < midA.length) out.push({ type: "removed", text: midA[i++] });
+      while (j < midB.length) out.push({ type: "added", text: midB[j++] });
+      return out.concat(a.slice(endA).map((text) => ({ type: "same", text })));
+    }
+
+    // Consecutive added (or removed) words become one highlighted run, so a cleaned-up
+    // phrase reads as a phrase instead of a row of single struck-through words.
+    function diffNode(before, after) {
+      const pieces = wordDiff(before, after);
+      const node = h("div", { class: "cleanup-diff" });
+      let changes = 0;
+      for (let i = 0; i < pieces.length; i += 1) {
+        const piece = pieces[i];
+        if (piece.type === "same") {
+          node.append(document.createTextNode(piece.text));
+          continue;
+        }
+        const type = piece.type;
+        const words = [];
+        while (i < pieces.length && pieces[i].type === type) {
+          if (pieces[i].text.trim()) words.push(pieces[i].text);
+          i += 1;
+        }
+        i -= 1;
+        if (!words.length) continue; // only spacing changed; the words around it show it
+        changes += 1;
+        node.append(h(type === "added" ? "ins" : "del", { text: words.join(" ") }));
+        const next = pieces[i + 1];
+        if (next && next.text.trim()) node.append(document.createTextNode(" "));
+      }
+      return changes ? node : h("span", { class: "muted", text: "No changes." });
+    }
+
+    function thinkingLabel(result) {
+      if (result.reasoning === "unsupported") return `${thinking.value} — this endpoint has no thinking setting, sent without it`;
+      if (result.reasoning === "sent") return thinking.value;
+      return "model default (nothing sent)";
+    }
+
+    function renderTestResult(result, original) {
+      // No timing here on purpose: what the model changed is what a test is for.
+      const parts = [cleanupBadge({ status: result.status, model: result.model, error: result.error })];
+      if (result.status === "failed") {
+        parts.push(h("p", { class: "field-note", text: "The original text is kept." }));
+        if (result.error) parts.push(h("p", { class: "form-error", text: `Error: ${result.error}` }));
+      } else if (result.status === "skipped" && result.error) {
+        parts.push(h("p", { class: "field-note", text: String(result.error) }));
+      }
+      const applied = result.status === "applied";
+      const changed = applied && typeof original === "string" && original.trim() && original !== result.text;
+      parts.push(
+        h("p", { class: "field-label", text: applied ? "Cleaned text" : "Original text" }),
+        h("div", { class: "record-result-text", text: result.text || "(empty)" }),
+        h(
+          "dl",
+          { class: "detail-meta compact cleanup-meta" },
+          h("div", { class: "diff-row" }, h("dt", { text: "Changed text" }), h("dd", {}, changed ? diffNode(original, result.text) : h("span", { class: "muted", text: applied ? "No changes." : "—" }))),
+          h("div", {}, h("dt", { text: "Status" }), h("dd", { text: result.status })),
+          h("div", {}, h("dt", { text: "Thinking" }), h("dd", { text: thinkingLabel(result) })),
+          h("div", {}, h("dt", { text: "Model" }), h("dd", { text: result.model || "—" })),
+          h("div", {}, h("dt", { text: "Endpoint" }), h("dd", { text: result.endpoint || "—" }))
+        )
+      );
+      replace(testResult, ...parts);
+    }
+
+    testButton.addEventListener("click", async () => {
+      const text = sample.value.trim();
+      if (!text) {
+        renderTestError("Enter some sample text to test with.");
+        sample.focus();
+        return;
+      }
+      testButton.disabled = true;
+      testResult.classList.add("is-loading");
+      testResult.replaceChildren(h("div", { class: "pair-status" }, h("span", { class: "spinner", "aria-hidden": "true" }), h("span", { text: "Asking the cleanup model…" })));
+      try {
+        const body = { text, ...collect() };
+        if (testProfile.value) {
+          const chosen = profileRows.find((row) => row.nameInput.value.trim().toLowerCase() === testProfile.value);
+          if (chosen) body.cleanup_prompt = chosen.promptInput.value.trim();
+        }
+        const limit = Math.max(API_LONG_TIMEOUT_MS, (Number(timeout.value) || 0) * 1000 + 15000);
+        renderTestResult(await api("/api/admin/cleanup/test", { method: "POST", body, timeout: limit }), text);
+      } catch (error) {
+        // Transport and validation problems. A failed cleanup is a normal result, shown above.
+        renderTestError(error.message);
+      } finally {
+        testButton.disabled = false;
+        testResult.classList.remove("is-loading");
+      }
+    });
+
+    const fields = h(
+      "div",
+      { class: "settings-fields" },
+      cleanupField({
+        id: "setting-cleanup_enabled",
+        label: "Clean up transcripts",
+        control: enabled,
+        notes: [h("p", { class: "field-note", text: "Off by default. The test below works either way." }), lockNote("cleanup_enabled")],
+        wide: true,
+      }),
+      cleanupField({ id: "setting-cleanup_provider", label: "Provider", control: provider, notes: [lockNote("cleanup_provider")] }),
+      cleanupField({
+        id: "setting-cleanup_model",
+        label: "Model",
+        control: model,
+        notes: [h("p", { class: "field-note", text: "Required when cleanup is on." }), lockNote("cleanup_model")],
+      }),
+      cleanupField({
+        id: "setting-cleanup_base_url",
+        label: "Base URL",
+        control: baseUrl,
+        notes: [h("p", { class: "field-note", text: "An OpenAI-compatible /v1 endpoint. Leave empty to use the provider default shown." }), lockNote("cleanup_base_url")],
+        wide: true,
+      }),
+      cleanupField({ id: "setting-cleanup_api_key", label: "API key", control: apiKey, notes: [keyNote, lockNote("cleanup_api_key")] }),
+      cleanupField({
+        id: "setting-cleanup_reasoning_effort",
+        label: "Thinking",
+        control: thinking,
+        notes: [thinkingNote, lockNote("cleanup_reasoning_effort")],
+      }),
+      cleanupField({
+        id: "setting-cleanup_timeout_seconds",
+        label: "Timeout (seconds)",
+        control: timeout,
+        notes: [h("p", { class: "field-note", text: "1–120. After this the original text is used." }), lockNote("cleanup_timeout_seconds")],
+      }),
+      h(
+        "div",
+        { class: "field field-wide" },
+        h("span", { class: "field-label", id: "cleanup-headers-label", text: "Custom headers" }),
+        h("div", { role: "group", "aria-labelledby": "cleanup-headers-label" }, headerList, headerEmpty),
+        h("div", { class: "header-add" }, addHeader),
+        h("p", { class: "field-note", text: "Extra headers sent with each request, for gateways and proxies." }),
+        lockNote("cleanup_headers")
+      ),
+      h(
+        "div",
+        { class: "field field-wide" },
+        h("div", { class: "field-label-row" }, h("label", { for: "setting-cleanup_prompt", text: "System prompt" }), resetPrompt),
+        prompt,
+        lockNote("cleanup_prompt")
+      ),
+      h(
+        "div",
+        { class: "field field-wide" },
+        h("div", { class: "field-label-row" }, h("span", { class: "field-label", id: "cleanup-profiles-label", text: "Profiles" }), restoreProfiles),
+        h("p", { class: "field-note", text: "Other prompts a client can choose per request, such as a Shortcut that cleans up prompts for an AI. A request that names a profile is cleaned up even when cleanup is switched off above (a model must be set)." }),
+        h("div", { role: "group", "aria-labelledby": "cleanup-profiles-label" }, profileList, profileEmpty),
+        h("div", { class: "header-add" }, addProfile),
+        lockNote("cleanup_profiles")
+      )
+    );
+
+    const test = h(
+      "section",
+      { class: "cleanup-test", "aria-labelledby": "cleanup-test-title" },
+      h("h3", { id: "cleanup-test-title", text: "Test cleanup" }),
+      h("p", { class: "field-note", text: "Runs the form values above, saved or not, on a sample. Nothing is stored." }),
+      h("div", { class: "field" }, h("label", { for: "cleanup-test-profile", text: "Prompt" }), testProfile),
+      h("div", { class: "field" }, h("label", { for: "cleanup-test-text", text: "Sample text" }), sample),
+      h("div", { class: "cleanup-test-actions" }, testButton),
+      testResult
+    );
+
+    state.cleanupForm = { collect };
+    replace($("#cleanup-fields"), fields, test);
+    $("#cleanup-error").hidden = true;
+    $("#cleanup-save-note").textContent = "";
+    $("#cleanup-save").disabled = false;
+  }
+
   async function saveSettings(event) {
     event.preventDefault();
     const settings = state.settings;
     if (!settings) return;
-    const button = $("#settings-save");
-    const note = $("#settings-save-note");
+    const fromCleanup = Boolean(event.submitter && event.submitter.id === "cleanup-save");
+    const buttons = [$("#settings-save"), $("#cleanup-save")];
+    const note = $(fromCleanup ? "#cleanup-save-note" : "#settings-save-note");
+    const errorNode = $(fromCleanup ? "#cleanup-error" : "#settings-error");
     const payload = {};
     $$("#settings-fields [data-setting]").forEach((input) => {
       if (input.disabled) return;
       const field = input.dataset.setting;
+      const kind = input.dataset.kind;
       if (input.type === "checkbox") payload[field] = input.checked;
-      else if (["beam_size", "translate_beam_size", "cpu_threads", "max_concurrency", "max_upload_mb", "model_idle_unload_seconds", "lang_confidence"].includes(field)) {
+      else if (kind === "number") {
         // An emptied number box means "leave unchanged", not 0 (0 disables some features).
         if (input.value.trim() !== "") payload[field] = Number(input.value);
-      }
-      else payload[field] = input.value.trim();
+      } else if (kind === "minutes") {
+        if (input.value.trim() !== "") payload[field] = Math.round(Number(input.value) * 60);
+      } else payload[field] = input.value.trim();
     });
-    button.disabled = true;
+    if (state.cleanupForm) Object.assign(payload, state.cleanupForm.collect({ skipLocked: true }));
+    errorNode.hidden = true;
+    $("#settings-error").hidden = true;
+    $("#cleanup-error").hidden = true;
+    buttons.forEach((button) => (button.disabled = true));
     note.textContent = "Saving…";
     try {
-      const response = await api("/api/admin/settings", { method: "POST", body: payload });
+      const response = await api("/api/admin/settings", { method: "POST", body: payload, timeout: 60000 });
       state.settings = response;
       renderSettings();
-      note.textContent = response.reload_requested ? "Saved. The new model is loading in the background." : "Saved.";
+      const savedNote = $(fromCleanup ? "#cleanup-save-note" : "#settings-save-note");
+      savedNote.textContent = response.reload_requested ? "Saved. The new model is loading in the background." : "Saved.";
       toast(response.reload_requested ? "Settings saved; model loading" : "Settings saved");
       if (response.reload_requested) pollModelStatus();
       refreshAfterMutation();
     } catch (error) {
       note.textContent = "";
-      toast(error.message, "error");
-      button.disabled = false;
+      // Validation errors (400) are explained next to the Save button; other failures also toast.
+      errorNode.textContent = error.message;
+      errorNode.hidden = false;
+      if (error.status !== 400) toast(error.message, "error");
+      buttons.forEach((button) => (button.disabled = false));
     }
   }
 
@@ -2620,7 +4986,11 @@
         const model = status.model || "Model";
         text.textContent = status.state === "error" ? "Model error" : status.state === "ready" ? `${model} · ${String(status.device || "cpu").toUpperCase()}` : `${statusLabelFor(status.state)} ${model}…`;
       }
+      // On narrow screens only the short label shows; the dot alone would be colour-only.
+      const short = chip.querySelector(".model-status-short");
+      if (short) short.textContent = statusLabelFor(status.state);
       chip.title = status.message || `Model: ${status.state}`;
+      chip.setAttribute("aria-label", `Model status: ${statusLabelFor(status.state)}${status.model ? `, ${status.model}` : ""}`);
     }
     const badge = $("#settings-model-badge");
     if (badge) {
@@ -2779,6 +5149,7 @@
 
   function bindStaticEvents() {
     $("#login-form").addEventListener("submit", login);
+    $("#boot-retry").addEventListener("click", () => boot());
     $("#logout-button").addEventListener("click", logout);
     $("#theme-button").addEventListener("click", cycleTheme);
     $("#record-button").addEventListener("click", openRecordModal);
@@ -2811,6 +5182,28 @@
       state.history.deviceId = event.target.value;
       loadHistory(true);
     });
+    $("#history-tag").addEventListener("change", (event) => {
+      state.history.tag = event.target.value;
+      loadHistory(true);
+    });
+    $("#history-starred").addEventListener("click", () => {
+      state.history.starred = !state.history.starred;
+      syncHistoryFilterControls();
+      loadHistory(true);
+    });
+    $$("#history-export [data-export]").forEach((link) => {
+      link.addEventListener("click", () => {
+        syncExportLinks();
+        setTimeout(() => $("#history-export").removeAttribute("open"), 0);
+      });
+    });
+    document.addEventListener("click", (event) => {
+      $$("details.menu[open]").forEach((menu) => {
+        if (!menu.contains(event.target)) menu.removeAttribute("open");
+      });
+    });
+    $("#jobs-upload").addEventListener("click", () => openRecordModal("file"));
+    $("#add-destination").addEventListener("click", () => openDestinationForm(null));
 
     document.addEventListener("click", (event) => {
       const copy = event.target.closest("[data-copy], [data-copy-target]");
@@ -2826,18 +5219,36 @@
         else if (target.dataset.close === "entry-overlay") closeEntry();
         return;
       }
-      if (event.target.id === "modal-root") closeModal();
+      if (event.target.id === "modal-root" && !state.modalSticky) closeModal();
       if (event.target.id === "entry-overlay") closeEntry();
       const action = event.target.closest('[data-action="add-device"]');
       if (action) openAddDevice();
     });
 
+    // Escape closes only the top-most overlay; Tab stays inside it.
     document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") closeEverything();
+      if (!state.overlays.length || event.defaultPrevented) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeTopOverlay();
+      } else if (event.key === "Tab") {
+        trapFocus(event);
+      }
+    });
+
+    // Safety net: an async handler that forgot its try/catch still tells the user.
+    window.addEventListener("unhandledrejection", (event) => {
+      const reason = event.reason;
+      event.preventDefault();
+      if (reason && reason.status === 401) return;
+      toast((reason && reason.message) || "Something went wrong.", "error");
     });
 
     window.addEventListener("hashchange", () => {
-      if (state.authenticated) showView(routeName(), { scroll: true });
+      if (!state.authenticated) return;
+      const recordRoute = takeRecordRoute();
+      showView(routeName(), { scroll: !recordRoute });
+      if (recordRoute) openRecordRoute(recordRoute);
     });
 
     document.addEventListener("visibilitychange", () => {
@@ -2845,5 +5256,7 @@
     });
   }
 
-  document.addEventListener("DOMContentLoaded", init);
+  document.addEventListener("DOMContentLoaded", () => {
+    init().catch((error) => showBootError(`Could not start the dashboard: ${(error && error.message) || error}`));
+  });
 })();

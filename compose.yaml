@@ -23,15 +23,23 @@ services:
       # Audio never touches disk. Uploads are held in memory anyway; this is defence in depth.
       - /tmp:size=256m,mode=1777
     healthcheck:
+      # Readiness, not liveness: 503 until setup is finished and a model is loaded, so a
+      # container that cannot transcribe shows as unhealthy. That is held on purpose: a
+      # fresh install stays unhealthy until the wizard is completed, and
+      # `restart: unless-stopped` does not restart on unhealthy. Only callers that gate on
+      # health (compose --wait, swarm, orchestrators) wait, which is the correct trade-off.
       test:
         - CMD
         - python
         - -c
-        - "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/healthz' % os.environ.get('WHUB_PORT', '8765'), timeout=4)"
+        - "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/readyz' % os.environ.get('WHUB_PORT', '8765'), timeout=4)"
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 120s
+      # Covers process start-up before the port is bound only, matching the Dockerfile.
+      # A first model download takes minutes; no fixed grace period can cover it, and the
+      # probe reports that honestly rather than waiting a token amount of time.
+      start_period: 30s
 
 volumes:
   whisper-hub-data:

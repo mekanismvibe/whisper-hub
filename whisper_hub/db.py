@@ -89,6 +89,99 @@ CREATE TRIGGER IF NOT EXISTS transcriptions_au AFTER UPDATE OF text ON transcrip
 END;
 """
 
+# Schema versions, applied in order on every start and recorded in ``PRAGMA user_version``.
+# ``CREATE TABLE IF NOT EXISTS`` above only covers the original tables: without these,
+# a new column would silently be missing on existing installs.
+SCHEMA_VERSION = 4
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _add_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+    if column not in _columns(conn, table):
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
+def _migration_2(conn: sqlite3.Connection) -> None:
+    # Per-device vocabulary: words and names Whisper should spell correctly.
+    _add_column(conn, "devices", "vocabulary", "TEXT")
+
+
+def _migration_3(conn: sqlite3.Connection) -> None:
+    # The transcript as Whisper produced it, plus what the optional cleanup pass did.
+    _add_column(conn, "transcriptions", "raw_text", "TEXT")
+    _add_column(conn, "transcriptions", "cleanup_status", "TEXT")
+    _add_column(conn, "transcriptions", "cleanup_model", "TEXT")
+    _add_column(conn, "transcriptions", "cleanup_ms", "INTEGER")
+
+
+def _migration_4(conn: sqlite3.Connection) -> None:
+    # Notes: an optional title, a star, an edit marker and free-form tags.
+    _add_column(conn, "transcriptions", "title", "TEXT")
+    _add_column(conn, "transcriptions", "starred", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "transcriptions", "edited_at", "TEXT")
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS tags (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE COLLATE NOCASE
+        );
+        CREATE TABLE IF NOT EXISTS transcription_tags (
+            transcription_id INTEGER NOT NULL REFERENCES transcriptions(id) ON DELETE CASCADE,
+            tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+            PRIMARY KEY (transcription_id, tag_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_transcription_tags_tag
+            ON transcription_tags(tag_id, transcription_id);
+        CREATE INDEX IF NOT EXISTS idx_transcriptions_starred
+            ON transcriptions(created_at DESC, id DESC) WHERE starred = 1;
+
+        -- Background transcription jobs. The audio itself is held in memory only; a
+        -- row records progress and, once finished, the timed segments for subtitles.
+        CREATE TABLE IF NOT EXISTS jobs (
+            id TEXT PRIMARY KEY,
+            device_id INTEGER REFERENCES devices(id) ON DELETE CASCADE,
+            status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'done', 'failed', 'cancelled')),
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            finished_at TEXT,
+            filename TEXT,
+            size_bytes INTEGER,
+            duration_s REAL,
+            progress_s REAL,
+            error TEXT,
+            transcription_id INTEGER REFERENCES transcriptions(id) ON DELETE SET NULL,
+            text TEXT,
+            result_json TEXT,
+            params_json TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_jobs_device_created ON jobs(device_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+
+        -- Where finished transcripts are forwarded (webhook, ntfy, markdown folder).
+        CREATE TABLE IF NOT EXISTS destinations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            config_json TEXT NOT NULL DEFAULT '{}',
+            device_ids_json TEXT,
+            created_at TEXT NOT NULL,
+            last_attempt_at TEXT,
+            last_success_at TEXT,
+            last_status TEXT,
+            last_error TEXT
+        );
+        """
+    )
+
+
+MIGRATIONS = ((2, _migration_2), (3, _migration_3), (4, _migration_4))
+
+TAG_SEPARATOR = "\x1f"
+
 DEVICE_QUERY = """
 SELECT d.*,
        (SELECT COUNT(*) FROM transcriptions t WHERE t.device_id = d.id) AS transcription_count,
@@ -99,14 +192,20 @@ SELECT d.*,
        (SELECT t.detected_language FROM transcriptions t
          WHERE t.device_id = d.id ORDER BY t.created_at DESC, t.id DESC LIMIT 1) AS last_language,
        (SELECT t.task FROM transcriptions t
-         WHERE t.device_id = d.id ORDER BY t.created_at DESC, t.id DESC LIMIT 1) AS last_task
+         WHERE t.device_id = d.id ORDER BY t.created_at DESC, t.id DESC LIMIT 1) AS last_task,
+       (SELECT COALESCE(SUM(t.audio_duration_s), 0) FROM transcriptions t
+         WHERE t.device_id = d.id) AS audio_seconds
 FROM devices d
 """
 
 TRANSCRIPTION_QUERY = """
-SELECT t.id, t.device_id, t.created_at, t.text, t.detected_language,
+SELECT t.id, t.device_id, t.created_at, t.text, t.raw_text, t.detected_language,
        t.language_probability, t.task, t.audio_duration_s, t.processing_ms,
        t.model, t.endpoint, t.client_user_agent,
+       t.cleanup_status, t.cleanup_model, t.cleanup_ms,
+       t.title, t.starred, t.edited_at,
+       (SELECT group_concat(g.name, char(31)) FROM transcription_tags tt
+          JOIN tags g ON g.id = tt.tag_id WHERE tt.transcription_id = t.id) AS tags_joined,
        d.name AS device_name, d.kind AS device_kind, d.deleted_at AS device_deleted_at
 FROM transcriptions t
 LEFT JOIN devices d ON d.id = t.device_id
@@ -139,6 +238,15 @@ def fts_query(raw: str) -> str | None:
     if not tokens:
         return None
     return " ".join(f'"{token}"*' for token in tokens)
+
+
+def _percentile(values: list[int], fraction: float) -> int | None:
+    """Nearest-rank percentile of an unsorted list, or None when there is no data."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, max(0, int(round(fraction * (len(ordered) - 1)))))
+    return ordered[index]
 
 
 def encode_cursor(created_at: str, row_id: int) -> str:
@@ -186,6 +294,12 @@ class Database:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(SCHEMA)
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            for target, migrate in MIGRATIONS:
+                if version < target:
+                    migrate(conn)
+                    version = target
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             # WAL lets history reads and new transcriptions proceed concurrently instead of a
             # long write (delete-all, export) stalling every request. Persists in the file.
             conn.execute("PRAGMA journal_mode = WAL")
@@ -203,6 +317,7 @@ class Database:
         item["deleted"] = deleted
         item["display_name"] = "Deleted device" if deleted else row["name"]
         item["has_key"] = row["key_hash"] is not None
+        item["vocabulary"] = row["vocabulary"] or ""
         item.pop("key_hash", None)
         return item
 
@@ -257,7 +372,13 @@ class Database:
             conn.close()
         return self._device(row) if row else None
 
-    def rename_device(self, device_id: int, name: str | None = None, kind: str | None = None) -> dict[str, Any] | None:
+    def rename_device(
+        self,
+        device_id: int,
+        name: str | None = None,
+        kind: str | None = None,
+        vocabulary: str | None = None,
+    ) -> dict[str, Any] | None:
         fields: list[str] = []
         values: list[Any] = []
         if name is not None:
@@ -266,6 +387,9 @@ class Database:
         if kind is not None:
             fields.append("kind = ?")
             values.append(kind)
+        if vocabulary is not None:
+            fields.append("vocabulary = ?")
+            values.append(vocabulary)
         if fields:
             values.append(device_id)
             with self._write_lock, self._connect() as conn:
@@ -287,6 +411,10 @@ class Database:
                 "UPDATE devices SET status = 'active', activated_at = COALESCE(activated_at, ?) WHERE id = ?",
                 (utc_now_iso(), device_id),
             )
+
+    def delete_pairing_codes(self, device_id: int) -> None:
+        with self._write_lock, self._connect() as conn:
+            conn.execute("DELETE FROM pairing_codes WHERE device_id = ?", (device_id,))
 
     def revoke_device(self, device_id: int) -> None:
         with self._write_lock, self._connect() as conn:
@@ -353,6 +481,26 @@ class Database:
         item["display_name"] = "Deleted device" if row["device_deleted_at"] else row["device_name"]
         return item
 
+    def latest_pairing(self, device_id: int) -> dict[str, Any] | None:
+        """State of a device's most recent pairing code, without the code itself."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT created_at, expires_at, claimed_at FROM pairing_codes "
+                "WHERE device_id = ? ORDER BY created_at DESC LIMIT 1",
+                (device_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if not row:
+            return None
+        return {
+            "created_at": row["created_at"],
+            "expires_at": row["expires_at"],
+            "claimed": row["claimed_at"] is not None,
+            "expired": row["expires_at"] <= utc_now_iso(),
+        }
+
     def claim_pairing(self, code_hash: str, key_hash: str, key_prefix: str) -> dict[str, Any] | None:
         """Atomically consume a pairing code and install a fresh device key."""
         now = utc_now_iso()
@@ -396,6 +544,9 @@ class Database:
         item["device_name"] = "Deleted device" if row["device_deleted_at"] else row["device_name"]
         item["device_deleted"] = row["device_deleted_at"] is not None
         item.pop("device_deleted_at", None)
+        joined = item.pop("tags_joined", None)
+        item["tags"] = sorted(joined.split(TAG_SEPARATOR), key=str.lower) if joined else []
+        item["starred"] = bool(item.get("starred"))
         return item
 
     def insert_transcription(
@@ -411,18 +562,24 @@ class Database:
         model: str | None,
         endpoint: str | None,
         client_user_agent: str | None,
+        raw_text: str | None = None,
+        cleanup_status: str | None = None,
+        cleanup_model: str | None = None,
+        cleanup_ms: int | None = None,
     ) -> dict[str, Any] | None:
         created_at = utc_now_iso()
         try:
             with self._write_lock, self._connect() as conn:
                 cur = conn.execute(
-                    "INSERT INTO transcriptions (device_id, created_at, text, detected_language, "
+                    "INSERT INTO transcriptions (device_id, created_at, text, raw_text, detected_language, "
                     "language_probability, task, audio_duration_s, processing_ms, model, endpoint, "
-                    "client_user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "client_user_agent, cleanup_status, cleanup_model, cleanup_ms) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         device_id,
                         created_at,
                         text,
+                        raw_text,
                         detected_language,
                         language_probability,
                         task,
@@ -431,6 +588,9 @@ class Database:
                         model,
                         endpoint,
                         (client_user_agent or "")[:500] or None,
+                        cleanup_status,
+                        cleanup_model,
+                        cleanup_ms,
                     ),
                 )
                 row_id = int(cur.lastrowid)
@@ -455,12 +615,10 @@ class Database:
         q: str | None = None,
         before: tuple[str, int] | None = None,
         limit: int = 50,
+        starred: bool = False,
+        tag: str | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
-        clauses: list[str] = []
-        params: list[Any] = []
-        if device_id is not None:
-            clauses.append("t.device_id = ?")
-            params.append(device_id)
+        clauses, params = self._filters(device_id=device_id, starred=starred, tag=tag)
         query = fts_query(q or "")
         if query:
             clauses.append(
@@ -485,6 +643,85 @@ class Database:
         has_more = len(rows) > limit
         return [self._transcription(row) for row in rows[:limit]], has_more
 
+    @staticmethod
+    def _filters(
+        *, device_id: int | None = None, starred: bool = False, tag: str | None = None
+    ) -> tuple[list[str], list[Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if device_id is not None:
+            clauses.append("t.device_id = ?")
+            params.append(device_id)
+        if starred:
+            clauses.append("t.starred = 1")
+        if tag:
+            clauses.append(
+                "t.id IN (SELECT tt.transcription_id FROM transcription_tags tt"
+                " JOIN tags g ON g.id = tt.tag_id WHERE g.name = ? COLLATE NOCASE)"
+            )
+            params.append(tag)
+        return clauses, params
+
+    def update_transcription(
+        self,
+        row_id: int,
+        *,
+        text: str | None = None,
+        title: str | None = None,
+        starred: bool | None = None,
+        tags: list[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Edit a note. The first text edit keeps the previous text as the original."""
+        with self._write_lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT text, raw_text FROM transcriptions WHERE id = ?", (row_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            fields: list[str] = []
+            values: list[Any] = []
+            if text is not None and text != row["text"]:
+                fields += ["text = ?", "edited_at = ?"]
+                values += [text, utc_now_iso()]
+                if row["raw_text"] is None:
+                    fields.append("raw_text = ?")
+                    values.append(row["text"])
+            if title is not None:
+                fields.append("title = ?")
+                values.append(title or None)
+            if starred is not None:
+                fields.append("starred = ?")
+                values.append(1 if starred else 0)
+            if fields:
+                conn.execute(
+                    f"UPDATE transcriptions SET {', '.join(fields)} WHERE id = ?", (*values, row_id)
+                )
+            if tags is not None:
+                conn.execute("DELETE FROM transcription_tags WHERE transcription_id = ?", (row_id,))
+                for name in tags:
+                    conn.execute("INSERT OR IGNORE INTO tags (name) VALUES (?)", (name,))
+                    conn.execute(
+                        "INSERT OR IGNORE INTO transcription_tags (transcription_id, tag_id) "
+                        "SELECT ?, id FROM tags WHERE name = ? COLLATE NOCASE",
+                        (row_id, name),
+                    )
+                conn.execute(
+                    "DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM transcription_tags)"
+                )
+        return self.get_transcription(row_id)
+
+    def list_tags(self) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT g.name, COUNT(tt.transcription_id) AS count FROM tags g "
+                "JOIN transcription_tags tt ON tt.tag_id = g.id "
+                "GROUP BY g.id ORDER BY count DESC, g.name COLLATE NOCASE"
+            ).fetchall()
+        finally:
+            conn.close()
+        return [{"name": row["name"], "count": row["count"]} for row in rows]
+
     def delete_transcription(self, row_id: int) -> bool:
         with self._write_lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM transcriptions WHERE id = ?", (row_id,))
@@ -494,12 +731,19 @@ class Database:
         local_now = datetime.now().astimezone()
         local_midnight = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
         today = local_midnight.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        # Words are counted in SQL (whitespace runs are not collapsed, so the count is a
+        # close estimate) to avoid pulling every transcript into memory.
+        totals = (
+            "SELECT COUNT(*) AS total, "
+            "COALESCE(SUM(audio_duration_s), 0) AS audio_seconds, "
+            "COALESCE(SUM(CASE WHEN TRIM(text) = '' THEN 0 ELSE "
+            "LENGTH(TRIM(text)) - LENGTH(REPLACE(TRIM(text), ' ', '')) + 1 END), 0) AS words "
+            "FROM transcriptions"
+        )
         conn = self._connect()
         try:
-            total = conn.execute("SELECT COUNT(*) FROM transcriptions").fetchone()[0]
-            today_count = conn.execute(
-                "SELECT COUNT(*) FROM transcriptions WHERE created_at >= ?", (today,)
-            ).fetchone()[0]
+            overall = conn.execute(totals).fetchone()
+            today_row = conn.execute(totals + " WHERE created_at >= ?", (today,)).fetchone()
             devices = conn.execute(
                 "SELECT COUNT(*) AS total, "
                 "SUM(CASE WHEN status = 'active' AND deleted_at IS NULL THEN 1 ELSE 0 END) AS active, "
@@ -507,31 +751,67 @@ class Database:
                 "FROM devices"
             ).fetchone()
             last = conn.execute("SELECT MAX(created_at) FROM transcriptions").fetchone()[0]
+            # Latency percentiles over the most recent clips only: a bounded scan that
+            # stays cheap on a large history and still reflects the current model.
+            latencies = [
+                int(row[0])
+                for row in conn.execute(
+                    "SELECT processing_ms FROM transcriptions WHERE processing_ms IS NOT NULL "
+                    "ORDER BY id DESC LIMIT 2000"
+                )
+            ]
         finally:
             conn.close()
         return {
-            "transcriptions_total": total,
-            "transcriptions_today": today_count,
+            "transcriptions_total": overall["total"] or 0,
+            "transcriptions_today": today_row["total"] or 0,
+            "audio_seconds_total": round(float(overall["audio_seconds"] or 0), 1),
+            "audio_seconds_today": round(float(today_row["audio_seconds"] or 0), 1),
+            "words_total": int(overall["words"] or 0),
+            "words_today": int(today_row["words"] or 0),
+            "latency_p50_ms": _percentile(latencies, 0.50),
+            "latency_p95_ms": _percentile(latencies, 0.95),
+            "latency_samples": len(latencies),
             "last_transcription_at": last,
             "devices_total": devices["total"] or 0,
             "devices_active": devices["active"] or 0,
             "devices_pending": devices["pending"] or 0,
         }
 
-    def iter_transcriptions(self, page_size: int = 2000) -> Iterator[list[dict[str, Any]]]:
-        """Every transcript in chronological order, one keyset page at a time.
+    def iter_transcriptions(
+        self,
+        page_size: int = 2000,
+        *,
+        device_id: int | None = None,
+        q: str | None = None,
+        starred: bool = False,
+        tag: str | None = None,
+    ) -> Iterator[list[dict[str, Any]]]:
+        """Every (matching) transcript in chronological order, one keyset page at a time.
 
         A fresh connection per page: the export streams from a worker thread and must not
         hold a read transaction (or a connection) across yields.
         """
+        clauses, params = self._filters(device_id=device_id, starred=starred, tag=tag)
+        query = fts_query(q or "")
+        if query:
+            clauses.append(
+                "t.id IN (SELECT rowid FROM transcriptions_fts WHERE transcriptions_fts MATCH ?)"
+            )
+            params.append(query)
+        elif (q or "").strip():
+            return
+        extra = "".join(f" AND {clause}" for clause in clauses)
         after: tuple[str, int] = ("", 0)
         while True:
             conn = self._connect()
             try:
                 rows = conn.execute(
                     TRANSCRIPTION_QUERY
-                    + " WHERE (t.created_at, t.id) > (?, ?) ORDER BY t.created_at ASC, t.id ASC LIMIT ?",
-                    (after[0], after[1], page_size),
+                    + " WHERE (t.created_at, t.id) > (?, ?)"
+                    + extra
+                    + " ORDER BY t.created_at ASC, t.id ASC LIMIT ?",
+                    (after[0], after[1], *params, page_size),
                 ).fetchall()
             finally:
                 conn.close()
@@ -600,3 +880,169 @@ class Database:
     def delete_setting(self, key: str) -> None:
         with self._write_lock, self._connect() as conn:
             conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+
+    # ------------------------------------------------------------------ jobs
+
+    JOB_QUERY = (
+        "SELECT j.*, d.name AS device_name, d.kind AS device_kind, d.deleted_at AS device_deleted_at "
+        "FROM jobs j LEFT JOIN devices d ON d.id = j.device_id"
+    )
+
+    @staticmethod
+    def _job(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        item["device_name"] = "Deleted device" if row["device_deleted_at"] else row["device_name"]
+        item.pop("device_deleted_at", None)
+        return item
+
+    def create_job(
+        self,
+        job_id: str,
+        *,
+        device_id: int,
+        filename: str | None,
+        size_bytes: int,
+        duration_s: float | None,
+        params_json: str,
+    ) -> dict[str, Any]:
+        with self._write_lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO jobs (id, device_id, status, created_at, filename, size_bytes, "
+                "duration_s, progress_s, params_json) VALUES (?, ?, 'queued', ?, ?, ?, ?, 0, ?)",
+                (job_id, device_id, utc_now_iso(), (filename or "")[:200] or None, size_bytes,
+                 duration_s, params_json),
+            )
+        job = self.get_job(job_id)
+        assert job is not None
+        return job
+
+    JOB_FIELDS = frozenset(
+        {"status", "started_at", "finished_at", "duration_s", "progress_s", "error",
+         "transcription_id", "text", "result_json"}
+    )
+
+    def update_job(self, job_id: str, **fields: Any) -> None:
+        unknown = set(fields) - self.JOB_FIELDS
+        if unknown:
+            raise ValueError(f"unknown job fields: {unknown}")
+        if not fields:
+            return
+        assignments = ", ".join(f"{name} = ?" for name in fields)
+        with self._write_lock, self._connect() as conn:
+            conn.execute(f"UPDATE jobs SET {assignments} WHERE id = ?", (*fields.values(), job_id))
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(self.JOB_QUERY + " WHERE j.id = ?", (job_id,)).fetchone()
+        finally:
+            conn.close()
+        return self._job(row) if row else None
+
+    def list_jobs(self, *, device_id: int | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        where = " WHERE j.device_id = ?" if device_id is not None else ""
+        params: tuple[Any, ...] = (device_id,) if device_id is not None else ()
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                self.JOB_QUERY + where + " ORDER BY j.created_at DESC LIMIT ?", (*params, limit)
+            ).fetchall()
+        finally:
+            conn.close()
+        return [self._job(row) for row in rows]
+
+    def delete_job(self, job_id: str) -> bool:
+        with self._write_lock, self._connect() as conn:
+            return conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,)).rowcount > 0
+
+    def fail_unfinished_jobs(self, message: str) -> int:
+        """Jobs whose audio was lost with the previous process can never finish."""
+        with self._write_lock, self._connect() as conn:
+            return conn.execute(
+                "UPDATE jobs SET status = 'failed', error = ?, finished_at = ? "
+                "WHERE status IN ('queued', 'running')",
+                (message, utc_now_iso()),
+            ).rowcount
+
+    def purge_jobs(self, before_iso: str) -> int:
+        with self._write_lock, self._connect() as conn:
+            return conn.execute(
+                "DELETE FROM jobs WHERE status IN ('done', 'failed', 'cancelled') AND created_at < ?",
+                (before_iso,),
+            ).rowcount
+
+    # ------------------------------------------------------------------ destinations
+
+    def list_destinations(self) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT * FROM destinations ORDER BY id").fetchall()
+        finally:
+            conn.close()
+        return [dict(row) for row in rows]
+
+    def get_destination(self, destination_id: int) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM destinations WHERE id = ?", (destination_id,)).fetchone()
+        finally:
+            conn.close()
+        return dict(row) if row else None
+
+    def create_destination(
+        self, *, name: str, kind: str, enabled: bool, config_json: str, device_ids_json: str | None
+    ) -> dict[str, Any]:
+        with self._write_lock, self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO destinations (name, kind, enabled, config_json, device_ids_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (name, kind, 1 if enabled else 0, config_json, device_ids_json, utc_now_iso()),
+            )
+            destination_id = int(cur.lastrowid)
+        item = self.get_destination(destination_id)
+        assert item is not None
+        return item
+
+    def update_destination(self, destination_id: int, **fields: Any) -> dict[str, Any] | None:
+        allowed = {"name", "kind", "enabled", "config_json", "device_ids_json"}
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"unknown destination fields: {unknown}")
+        if fields:
+            assignments = ", ".join(f"{name} = ?" for name in fields)
+            values = [int(v) if isinstance(v, bool) else v for v in fields.values()]
+            with self._write_lock, self._connect() as conn:
+                row = conn.execute(
+                    "SELECT kind FROM destinations WHERE id = ?", (destination_id,)
+                ).fetchone()
+                conn.execute(
+                    f"UPDATE destinations SET {assignments} WHERE id = ?", (*values, destination_id)
+                )
+                if row is not None and fields.get("kind") not in (None, row["kind"]):
+                    # A different type of destination has a different outcome history.
+                    conn.execute(
+                        "UPDATE destinations SET last_attempt_at = NULL, last_success_at = NULL, "
+                        "last_status = NULL, last_error = NULL WHERE id = ?",
+                        (destination_id,),
+                    )
+        return self.get_destination(destination_id)
+
+    def delete_destination(self, destination_id: int) -> bool:
+        with self._write_lock, self._connect() as conn:
+            return conn.execute("DELETE FROM destinations WHERE id = ?", (destination_id,)).rowcount > 0
+
+    def record_delivery(self, destination_id: int, *, ok: bool, error: str | None) -> None:
+        now = utc_now_iso()
+        with self._write_lock, self._connect() as conn:
+            if ok:
+                conn.execute(
+                    "UPDATE destinations SET last_attempt_at = ?, last_success_at = ?, "
+                    "last_status = 'ok', last_error = NULL WHERE id = ?",
+                    (now, now, destination_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE destinations SET last_attempt_at = ?, last_status = 'error', "
+                    "last_error = ? WHERE id = ?",
+                    (now, (error or "")[:500], destination_id),
+                )

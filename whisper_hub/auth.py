@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -57,7 +58,9 @@ async def require_device(request: Request) -> dict[str, Any]:
             code="invalid_api_key",
         )
     db = request.app.state.db
-    device = db.get_device_by_key_hash(hash_device_key(key))
+    # The lookup is a single indexed read, but it shares the database with exports and
+    # history reads: keep any busy wait off the event loop.
+    device = await asyncio.to_thread(db.get_device_by_key_hash, hash_device_key(key))
     if device is None:
         raise ApiError(
             401,
@@ -75,7 +78,7 @@ async def require_device(request: Request) -> dict[str, Any]:
     now = time.monotonic()
     if previous is None or now - previous[0] > 60 or previous[1:] != (ip, agent):
         seen[device["id"]] = (now, ip, agent)
-        db.touch_device(device["id"], ip, agent)
+        await asyncio.to_thread(db.touch_device, device["id"], ip, agent)
     return device
 
 
@@ -93,18 +96,32 @@ async def require_admin(request: Request) -> None:
 
 
 class LoginLimiter:
-    """In-memory exponential backoff keyed by client address."""
+    """In-memory exponential backoff keyed by client address.
 
-    def __init__(self, *, threshold: int = 5, base_seconds: float = 30.0, max_seconds: float = 900.0) -> None:
+    Failures decay: after ``decay_seconds`` of quiet (measured from the last failure or
+    the end of a lockout, whichever is later) the counter starts again. Without that, a
+    single burst of typos would leave the correct password refused for good.
+    """
+
+    def __init__(
+        self,
+        *,
+        threshold: int = 5,
+        base_seconds: float = 30.0,
+        max_seconds: float = 900.0,
+        decay_seconds: float = 900.0,
+    ) -> None:
         self.threshold = threshold
         self.base_seconds = base_seconds
         self.max_seconds = max_seconds
-        self._failures: dict[str, tuple[int, float]] = {}
+        self.decay_seconds = decay_seconds
+        # key -> (failures, locked_until, last_failure)
+        self._failures: dict[str, tuple[int, float, float]] = {}
         self._lock = threading.Lock()
 
     def retry_after(self, key: str) -> int:
         with self._lock:
-            _, locked_until = self._failures.get(key, (0, 0.0))
+            _, locked_until, _ = self._failures.get(key, (0, 0.0, 0.0))
             remaining = locked_until - time.monotonic()
             return max(0, int(remaining) + (1 if remaining > 0 else 0))
 
@@ -119,20 +136,22 @@ class LoginLimiter:
             )
 
     def record_failure(self, key: str) -> None:
+        now = time.monotonic()
         with self._lock:
             if len(self._failures) > 10_000:
                 # Forget sources whose lockout ended long ago so the map cannot grow forever.
-                now = time.monotonic()
                 self._failures = {
                     k: v for k, v in self._failures.items() if v[1] > now - self.max_seconds
                 }
-            failures, _ = self._failures.get(key, (0, 0.0))
+            failures, locked_until, last_failure = self._failures.get(key, (0, 0.0, 0.0))
+            if now - max(last_failure, locked_until) > self.decay_seconds:
+                failures = 0
             failures += 1
             locked_until = 0.0
             if failures >= self.threshold:
                 delay = min(self.max_seconds, self.base_seconds * (2 ** (failures - self.threshold)))
-                locked_until = time.monotonic() + delay
-            self._failures[key] = (failures, locked_until)
+                locked_until = now + delay
+            self._failures[key] = (failures, locked_until, now)
 
     def record_success(self, key: str) -> None:
         with self._lock:

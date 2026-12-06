@@ -28,7 +28,7 @@ def test_every_response_format(admin: TestClient, endpoint: str, response_format
     assert response.headers["X-Whub-Transcription-Id"].isdigit()
 
     if response_format == "json":
-        assert response.json() == {"text": "Hello world."}
+        assert response.json()["text"] == "Hello world."
     elif response_format == "text":
         assert response.text == "Hello world."
         assert response.headers["content-type"].startswith("text/plain")
@@ -69,11 +69,11 @@ def test_apple_shortcuts_default_to_plain_text(admin: TestClient):
     explicit = admin.post(
         "/v1/audio/transcriptions", headers=shortcut, files={"file": FILE}, data={"response_format": "json"}
     )
-    assert explicit.json() == {"text": "Hello world."}
+    assert explicit.json()["text"] == "Hello world."
     other = admin.post("/v1/audio/transcriptions?response_format=text", headers=auth(key), files={"file": FILE})
     assert other.text == "Hello world."
     default = post_audio(admin, key, "transcriptions")
-    assert default.json() == {"text": "Hello world."}
+    assert default.json()["text"] == "Hello world."
 
 
 def test_translation_format_headers_and_verbose_language(admin: TestClient):

@@ -78,6 +78,23 @@ def _steps_html(steps: list[str]) -> str:
     return "<ol class=\"steps\">" + "".join(f"<li>{rich_text(step)}</li>" for step in steps) + "</ol>"
 
 
+def _addons_html(addons: list[dict[str, Any]]) -> str:
+    """Optional extras for a guide, one collapsed section each."""
+    if not addons:
+        return ""
+    items = "".join(
+        f'<details class="details addon"><summary>{rich_text(addon["title"])}</summary>'
+        + (f'<p class="note">{rich_text(addon["summary"])}</p>' if addon.get("summary") else "")
+        + f'{_steps_html(addon["steps"])}</details>'
+        for addon in addons
+    )
+    return (
+        '<h3 class="subhead">Add more (optional)</h3>'
+        '<p class="note">The steps above are a complete shortcut. Each extra below is '
+        "independent: open the ones you want.</p>" + items
+    )
+
+
 def render_setup_page(payload: dict[str, Any]) -> str:
     values = []
     for item in payload["values"]:
@@ -91,10 +108,21 @@ def render_setup_page(payload: dict[str, Any]) -> str:
         )
     values_block = "".join(values)
     guide = payload["guide"]
-    alternatives = "".join(
+    alternatives = ('<h3 class="subhead">Or use another app</h3>' if guide["alternatives"] else "") + "".join(
         f'<details class="details"><summary>{rich_text(item["title"])}</summary>'
-        f'{_steps_html(item["steps"])}</details>'
+        f'{_steps_html(item["steps"])}{_addons_html(item.get("addons", []))}</details>'
         for item in guide["alternatives"]
+    )
+    # The key rides in the fragment, which never reaches the server; the app stores it
+    # and wipes it from the address bar.
+    live_url = f'{payload["base_url"]}/app/#key={payload["api_key"]}'
+    live_app = (
+        '<div class="live-app"><p class="label">Live text on this device</p>'
+        f'<a class="btn btn-primary" href="{html.escape(live_url, quote=True)}">Open Whisper Live</a>'
+        '<p class="note">An installable web app: text appears as you speak. Add it to the Home Screen '
+        "or Dock from the browser’s share or install menu. On iPhone and iPad the Home Screen app keeps "
+        "its own storage, so paste the key there once. It needs the hub’s HTTPS address with a "
+        "certificate this device trusts.</p></div>"
     )
     if payload.get("https_url"):
         url_note = (
@@ -115,12 +143,14 @@ def render_setup_page(payload: dict[str, Any]) -> str:
     <strong>only once</strong> — store it in a password manager if you might need it again.</p>
     {values_block}
     {url_note}
+    {live_app}
   </section>
 
   <section class="card">
     <p class="eyebrow">Next steps</p>
     <h2>{rich_text(guide["title"])}</h2>
     {_steps_html(guide["steps"])}
+    {_addons_html(guide.get("addons", []))}
     {alternatives}
     <h3 class="subhead">Any OpenAI-compatible client</h3>
     {_steps_html(payload["generic"]["steps"])}

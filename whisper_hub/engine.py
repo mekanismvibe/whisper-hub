@@ -8,14 +8,38 @@ import threading
 import time
 from dataclasses import dataclass, field
 from io import BytesIO
+from collections.abc import Callable
 from typing import Any, Protocol
 
 import numpy as np
 
 from .config import Config
-from .errors import DecodeError, EngineBusyError
+from .errors import AudioTooLongError, DecodeError, EngineBusyError
 
 logger = logging.getLogger(__name__)
+
+# Phrases Whisper invents on silence, fans and keyboard noise. Only dropped when the
+# model itself reports a high no-speech probability for the segment.
+_HALLUCINATION_PHRASES = frozenset(
+    {
+        "thank you",
+        "thank you very much",
+        "thank you so much",
+        "thanks",
+        "thanks for watching",
+        "thanks for watching everyone",
+        "please subscribe",
+        "subtitles by the amara org community",
+        "you",
+        "bye",
+        "bye bye",
+        "music",
+        "applause",
+        "amen",
+    }
+)
+_NO_SPEECH_THRESHOLD = 0.6
+_LOG_PROB_THRESHOLD = -1.0
 
 
 @dataclass
@@ -27,6 +51,24 @@ class TranscriptionResult:
     duration_s: float | None
     segments: list[dict[str, Any]] = field(default_factory=list)
     model: str = ""
+
+
+SegmentCallback = Callable[[dict[str, Any]], None]
+
+
+def _consume(segments: Any, on_segment: SegmentCallback | None) -> list[Any]:
+    """Drain a faster-whisper segment generator, reporting each segment as it is decoded.
+
+    faster-whisper decodes lazily, so the callback fires while the audio is still being
+    processed: background jobs use it for progress, streaming responses for deltas. The
+    callback may raise to stop decoding early (a cancelled job, a closed connection).
+    """
+    consumed: list[Any] = []
+    for segment in segments:
+        consumed.append(segment)
+        if on_segment is not None:
+            on_segment(_segment_dict(segment, len(consumed) - 1))
+    return consumed
 
 
 class TranscribeModel(Protocol):
@@ -115,7 +157,7 @@ def _is_multilingual(model: Any) -> bool:
     return bool(getattr(getattr(model, "model", None), "is_multilingual", True))
 
 
-def _decode_audio(data: bytes) -> np.ndarray:
+def _decode_audio(data: bytes, max_seconds: float | None = None) -> np.ndarray:
     """Decode any audio container to 16 kHz mono float32, entirely in memory.
 
     Mirrors ``faster_whisper.audio.decode_audio`` (same s16 mono resampler and
@@ -123,13 +165,19 @@ def _decode_audio(data: bytes) -> np.ndarray:
     resampled int16 chunks directly. That skips upstream's BytesIO copy, its second
     float32 allocation and its trailing ``gc.collect()``, which costs tens of
     milliseconds once torch and the models are loaded.
+
+    ``max_seconds`` caps the decoded length. The upload limit only bounds bytes: a
+    100 MB low-bitrate file can decode to hours of audio and gigabytes of samples, so
+    the cap is enforced both on the container's declared duration and while decoding.
     """
     import av
 
+    max_samples = int(max_seconds * 16000) if max_seconds and max_seconds > 0 else None
     resampler = av.audio.resampler.AudioResampler(
         format="s16", layout="mono", rate=16000
     )
     chunks: list[np.ndarray] = []
+    decoded = 0
 
     def valid_frames(frames: Any) -> Any:
         iterator = iter(frames)
@@ -151,21 +199,76 @@ def _decode_audio(data: bytes) -> np.ndarray:
         if fifo.samples > 0:
             yield fifo.read()
 
+    def collect(resampled_frames: Any) -> None:
+        nonlocal decoded
+        for resampled in resampled_frames:
+            chunk = resampled.to_ndarray().reshape(-1)
+            decoded += len(chunk)
+            if max_samples is not None and decoded > max_samples:
+                raise AudioTooLongError(max_seconds or 0)
+            chunks.append(chunk)
+
     with av.open(BytesIO(data), mode="r", metadata_errors="ignore") as container:
+        if max_samples is not None:
+            declared = getattr(container, "duration", None)
+            if declared and declared / 1_000_000 > max_seconds:  # type: ignore[operator]
+                raise AudioTooLongError(max_seconds or 0)
         for frame in grouped(valid_frames(container.decode(audio=0))):
-            chunks.extend(
-                resampled.to_ndarray().reshape(-1)
-                for resampled in resampler.resample(frame)
-            )
+            collect(resampler.resample(frame))
         # Flush the resampler so the tail samples are not dropped.
-        chunks.extend(
-            resampled.to_ndarray().reshape(-1)
-            for resampled in resampler.resample(None)
-        )
+        collect(resampler.resample(None))
     samples = np.concatenate(chunks) if chunks else np.empty(0, dtype=np.int16)
     audio = samples.astype(np.float32)
     audio /= 32768.0
     return audio
+
+
+def _normalize_phrase(text: str) -> str:
+    return " ".join("".join(char if char.isalnum() else " " for char in text.lower()).split())
+
+
+def _is_likely_hallucination(segment: dict[str, Any]) -> bool:
+    """True for segments Whisper produced from noise rather than speech.
+
+    faster-whisper already drops segments that are both no-speech and low-confidence.
+    What survives that is the classic "Thank you." on a silent or noisy clip: confident,
+    but with a high no-speech probability and one of a handful of stock phrases.
+    """
+    no_speech = segment.get("no_speech_prob")
+    if not isinstance(no_speech, (int, float)) or no_speech < _NO_SPEECH_THRESHOLD:
+        return False
+    avg_logprob = segment.get("avg_logprob")
+    if isinstance(avg_logprob, (int, float)) and avg_logprob < _LOG_PROB_THRESHOLD:
+        return True
+    text = str(segment.get("text") or "")
+    if not _normalize_phrase(text):
+        # Punctuation or symbols only.
+        return True
+    return _normalize_phrase(text) in _HALLUCINATION_PHRASES
+
+
+def drop_hallucinated_segments(result: TranscriptionResult) -> int:
+    """Remove noise-induced segments from a result; returns how many were dropped."""
+    kept = [segment for segment in result.segments if not _is_likely_hallucination(segment)]
+    dropped = len(result.segments) - len(kept)
+    if dropped:
+        result.segments = kept
+        result.text = "".join(str(segment.get("text") or "") for segment in kept).strip()
+    return dropped
+
+
+def _prompt_options(prompt: str | None, vocabulary: str | None) -> dict[str, Any]:
+    """Decode hints: the client's prompt plus the device's vocabulary.
+
+    faster-whisper ignores ``hotwords`` when an ``initial_prompt`` is set, so the two
+    are merged into one prompt in that case.
+    """
+    initial_prompt = prompt or None
+    hotwords = vocabulary or None
+    if prompt and vocabulary:
+        initial_prompt = f"{prompt} {vocabulary}"
+        hotwords = None
+    return {"initial_prompt": initial_prompt, "hotwords": hotwords}
 
 
 def _detector(models: ModelSource) -> Any | None:
@@ -190,6 +293,8 @@ def run_policy(
     translate_beam_size: int = 5,
     without_timestamps: bool = False,
     non_english: bool = False,
+    vocabulary: str | None = None,
+    on_segment: SegmentCallback | None = None,
 ) -> TranscriptionResult:
     """Detect the language, then transcribe English or translate everything else.
 
@@ -210,6 +315,8 @@ def run_policy(
             beam_size=beam_size,
             speech=speech,
             without_timestamps=without_timestamps,
+            vocabulary=vocabulary,
+            on_segment=on_segment,
         )
     if models is None:
         raise RuntimeError("non-English support needs a Whisper model")
@@ -225,6 +332,8 @@ def run_policy(
             honor_client_language=honor_client_language,
             lang_confidence=lang_confidence,
             without_timestamps=without_timestamps,
+            vocabulary=vocabulary,
+            on_segment=on_segment,
         )
     model, model_name = models.get_model(translate=False)
     language = language_hint if honor_client_language else None
@@ -239,13 +348,14 @@ def run_policy(
                 return _translate_only(
                     models, audio, detected=detected_hint, language_probability=probability,
                     prompt=prompt, translate_beam_size=translate_beam_size,
-                    without_timestamps=without_timestamps,
+                    without_timestamps=without_timestamps, vocabulary=vocabulary,
+                    on_segment=on_segment,
                 )
             language = "en"
     common: dict[str, Any] = {
         "vad_filter": True,
         "condition_on_previous_text": False,
-        "initial_prompt": prompt or None,
+        **_prompt_options(prompt, vocabulary),
         "without_timestamps": without_timestamps,
     }
     transcribe_options = {**common, "beam_size": beam_size}
@@ -263,7 +373,7 @@ def run_policy(
     )
     task = "transcribe"
     if detected == "en":
-        consumed = list(segments)
+        consumed = _consume(segments, on_segment)
         active_info = info
         active_model = model_name
     elif treat_as_english:
@@ -273,7 +383,7 @@ def run_policy(
         segments, english_info = model.transcribe(
             audio, task="transcribe", language="en", **transcribe_options
         )
-        consumed = list(segments)
+        consumed = _consume(segments, on_segment)
         active_info = english_info
         active_model = model_name
     else:
@@ -283,7 +393,7 @@ def run_policy(
         segments, translated_info = translator.transcribe(
             audio, task="translate", language=detected, **translate_options
         )
-        consumed = list(segments)
+        consumed = _consume(segments, on_segment)
         active_info = translated_info
         active_model = translator_name
         task = "translate"
@@ -308,6 +418,8 @@ def _run_english_only_policy(
     beam_size: int,
     speech: SpeechSource | None,
     without_timestamps: bool,
+    vocabulary: str | None = None,
+    on_segment: SegmentCallback | None = None,
 ) -> TranscriptionResult:
     """Transcribe every clip as English: no detection, no translation, no Whisper for Parakeet."""
     if speech is not None:
@@ -346,10 +458,10 @@ def _run_english_only_policy(
         vad_filter=True,
         beam_size=beam_size,
         condition_on_previous_text=False,
-        initial_prompt=prompt or None,
+        **_prompt_options(prompt, vocabulary),
         without_timestamps=without_timestamps,
     )
-    consumed = list(segments)
+    consumed = _consume(segments, on_segment)
     return TranscriptionResult(
         text="".join(getattr(segment, "text", "") for segment in consumed).strip(),
         detected_language="en",
@@ -370,14 +482,16 @@ def _translate_only(
     prompt: str | None,
     translate_beam_size: int,
     without_timestamps: bool,
+    vocabulary: str | None = None,
+    on_segment: SegmentCallback | None = None,
 ) -> TranscriptionResult:
     translator, translator_name = models.get_model(translate=True)
     segments, info = translator.transcribe(
         audio, task="translate", language=detected, vad_filter=True,
         beam_size=translate_beam_size, condition_on_previous_text=False,
-        initial_prompt=prompt or None, without_timestamps=without_timestamps,
+        **_prompt_options(prompt, vocabulary), without_timestamps=without_timestamps,
     )
-    consumed = list(segments)
+    consumed = _consume(segments, on_segment)
     return TranscriptionResult(
         text="".join(getattr(segment, "text", "") for segment in consumed).strip(),
         detected_language=detected,
@@ -408,12 +522,14 @@ def _run_hybrid_policy(
     honor_client_language: bool,
     lang_confidence: float,
     without_timestamps: bool,
+    vocabulary: str | None = None,
+    on_segment: SegmentCallback | None = None,
 ) -> TranscriptionResult:
     """Whisper detects (and translates), Parakeet transcribes English without decoding it twice."""
     common: dict[str, Any] = {
         "vad_filter": True,
         "condition_on_previous_text": False,
-        "initial_prompt": prompt or None,
+        **_prompt_options(prompt, vocabulary),
         "without_timestamps": without_timestamps,
     }
     transcribe_options = {**common, "beam_size": beam_size}
@@ -465,7 +581,7 @@ def _run_hybrid_policy(
         segments, info = model.transcribe(
             audio, task="transcribe", language="en", **transcribe_options
         )
-        consumed = list(segments)
+        consumed = _consume(segments, on_segment)
         text = "".join(getattr(segment, "text", "") for segment in consumed).strip()
         return TranscriptionResult(
             text=text,
@@ -481,7 +597,7 @@ def _run_hybrid_policy(
     segments, info = translator.transcribe(
         audio, task="translate", language=detected, **translate_options
     )
-    consumed = list(segments)
+    consumed = _consume(segments, on_segment)
     text = "".join(getattr(segment, "text", "") for segment in consumed).strip()
     return TranscriptionResult(
         text=text,
@@ -847,66 +963,134 @@ class WhisperEngine:
         prompt: str | None = None,
         language: str | None = None,
         without_timestamps: bool = False,
+        vocabulary: str | None = None,
+        on_segment: SegmentCallback | None = None,
     ) -> TranscriptionResult:
         with self._inflight_lock:
             self._inflight += 1
         try:
-            return self._transcribe_bytes(
-                data,
+            if self.models is not None:
+                self.models.touch()
+            try:
+                audio = _decode_audio(data, self.config.max_audio_seconds)
+            except AudioTooLongError:
+                raise
+            except Exception as exc:
+                raise DecodeError("could not decode audio") from exc
+            finally:
+                data = b""  # release the upload before inference
+            if getattr(audio, "size", 0) == 0:
+                raise DecodeError("audio stream is empty")
+            return self._run(
+                audio,
                 prompt=prompt,
                 language=language,
                 without_timestamps=without_timestamps,
+                vocabulary=vocabulary,
+                on_segment=on_segment,
             )
         finally:
-            if self.models is not None:
-                self.models.touch()
-            touch = getattr(self.speech, "touch", None)
-            if callable(touch):
-                touch()
-            with self._inflight_lock:
-                self._inflight -= 1
-                release = self._retired and self._inflight == 0
-            if release:
-                self.unload()
+            self._finish_request()
 
-    def _transcribe_bytes(
+    def transcribe_audio(
         self,
-        data: bytes,
+        audio: Any,
+        *,
+        prompt: str | None = None,
+        language: str | None = None,
+        without_timestamps: bool = True,
+        vocabulary: str | None = None,
+        beam_size: int | None = None,
+        on_segment: SegmentCallback | None = None,
+    ) -> TranscriptionResult:
+        """Transcribe already-decoded 16 kHz mono float32 samples (live streaming).
+
+        ``beam_size`` overrides the configured beam for this call: live partials use a
+        greedy decode and re-decode with the full beam once an utterance is final.
+        """
+        with self._inflight_lock:
+            self._inflight += 1
+        try:
+            if getattr(audio, "size", 0) == 0:
+                raise DecodeError("audio stream is empty")
+            return self._run(
+                audio,
+                prompt=prompt,
+                language=language,
+                without_timestamps=without_timestamps,
+                vocabulary=vocabulary,
+                beam_size=beam_size,
+                on_segment=on_segment,
+            )
+        finally:
+            self._finish_request()
+
+    def _finish_request(self) -> None:
+        if self.models is not None:
+            self.models.touch()
+        touch = getattr(self.speech, "touch", None)
+        if callable(touch):
+            touch()
+        with self._inflight_lock:
+            self._inflight -= 1
+            release = self._retired and self._inflight == 0
+        if release:
+            self.unload()
+
+    def _run(
+        self,
+        audio: Any,
         *,
         prompt: str | None,
         language: str | None,
         without_timestamps: bool,
+        vocabulary: str | None = None,
+        beam_size: int | None = None,
+        on_segment: SegmentCallback | None = None,
     ) -> TranscriptionResult:
-        if self.models is not None:
-            self.models.touch()
+        emitted = 0
+
+        def report(segment: dict[str, Any]) -> None:
+            # Noise-induced segments never reach a stream or a progress listener either.
+            nonlocal emitted
+            if on_segment is None or _is_likely_hallucination(segment):
+                return
+            emitted += 1
+            on_segment(segment)
+
         try:
-            audio = _decode_audio(data)
-        except Exception as exc:
-            raise DecodeError("could not decode audio") from exc
-        finally:
-            data = b""  # release the upload before inference
-        if getattr(audio, "size", 0) == 0:
-            raise DecodeError("audio stream is empty")
-        try:
-            return run_policy(
+            result = run_policy(
                 self.models,
                 audio,
                 prompt=prompt,
                 language_hint=language,
-                beam_size=self.config.beam_size,
-                translate_beam_size=self.config.translate_beam_size,
+                beam_size=beam_size or self.config.beam_size,
+                translate_beam_size=beam_size or self.config.translate_beam_size,
                 honor_client_language=self.config.honor_client_language,
                 lang_confidence=self.config.lang_confidence,
                 speech=self.speech,
                 without_timestamps=without_timestamps,
                 non_english=self.config.non_english,
+                vocabulary=vocabulary,
+                on_segment=report if on_segment is not None else None,
             )
         except DecodeError:
             raise
         except Exception as exc:
+            if on_segment is not None and getattr(exc, "whub_cancel", False):
+                raise
             raise EngineBusyError("transcription failed") from exc
         finally:
             del audio
+        dropped = drop_hallucinated_segments(result)
+        if dropped:
+            # Never log the text itself, only that noise-induced segments were removed.
+            logger.info("dropped %d likely hallucinated segment(s)", dropped)
+        if on_segment is not None and emitted == 0:
+            # Engines that return everything at once (Parakeet) report their segments now.
+            for segment in result.segments:
+                on_segment(segment)
+        return result
 
     def retire(self) -> None:
         """Called after a hot swap: free this engine's models once its last request ends."""
@@ -921,6 +1105,21 @@ class WhisperEngine:
         whisper_unloaded = bool(unload()) if callable(unload) else False
         parakeet_unloaded = self.speech.unload() if self.speech is not None else False
         return whisper_unloaded or parakeet_unloaded
+
+    def unload_if_idle(self, timeout: float) -> bool:
+        """Free the models after ``timeout`` idle seconds, never under a running request.
+
+        Checking ``busy`` and unloading in two steps races a request that starts in
+        between: Photon would be closed under it and Whisper evicted mid-decode. The
+        in-flight counter is held for the whole decision so a request either starts
+        first (and the unload waits for the next tick) or the unload wins cleanly.
+        """
+        with self._inflight_lock:
+            if self._inflight > 0 or self._retired or not self.models_loaded:
+                return False
+            if self.idle_seconds < timeout:
+                return False
+            return self.unload()
 
     def load(self) -> None:
         load = getattr(self.models, "load", None)
@@ -941,6 +1140,8 @@ class EngineProtocol(Protocol):
         prompt: str | None = None,
         language: str | None = None,
         without_timestamps: bool = False,
+        vocabulary: str | None = None,
+        on_segment: SegmentCallback | None = None,
     ) -> TranscriptionResult: ...
 
     def unload(self) -> bool: ...

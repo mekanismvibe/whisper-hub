@@ -86,7 +86,7 @@ def test_gzip_streamed_csv_export(admin: TestClient, fake: FakeEngine):
     assert export.headers["content-encoding"] == "gzip"
     assert "attachment" in export.headers["content-disposition"]
     body = export.text.lstrip("\ufeff")
-    assert body.splitlines()[0] == "created_at,device,detected_language,task,text"
+    assert body.splitlines()[0] == "created_at,device,detected_language,task,text,title,starred,tags"
     assert "Long transcript text." in body
 
 
@@ -113,4 +113,4 @@ def test_gzip_keeps_v1_upload_responses_intact(admin: TestClient, fake: FakeEngi
     )
     assert small.status_code == 200
     assert "content-encoding" not in small.headers
-    assert small.json() == {"text": "Hello world."}
+    assert small.json()["text"] == "Hello world."

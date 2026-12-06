@@ -11,7 +11,7 @@ from .errors import PayloadTooLarge
 
 OVERHEAD_ALLOWANCE = 1024 * 1024  # multipart headers and boundaries
 JSON_BODY_LIMIT = 1024 * 1024  # everything that is not an audio upload
-UPLOAD_PATHS = ("/v1/audio/", "/api/admin/web-transcribe")
+UPLOAD_PATHS = ("/v1/audio/", "/api/admin/web-transcribe", "/api/admin/jobs")
 
 
 class BodyLimitMiddleware:
