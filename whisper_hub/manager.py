@@ -91,9 +91,14 @@ class EngineManager:
         status["device"] = getattr(self._engine, "device", None)
         status["compute_type"] = getattr(self._engine, "compute_type", None)
         status["loaded_models"] = list(getattr(self._engine, "loaded_models", []) or [])
-        status["non_english"] = bool(
-            getattr(getattr(self._engine, "config", None), "non_english", False)
-        )
+        config = getattr(self._engine, "config", None)
+        status["non_english"] = bool(getattr(config, "non_english", False))
+        # The model that transcribes English: Parakeet replaces the Whisper main model.
+        status["english_model"] = (
+            getattr(config, "parakeet_model", "")
+            if getattr(config, "english_engine", "") == "parakeet"
+            else getattr(config, "model", "")
+        ) or status.get("model", "")
         return status
 
     def mark_ready(self) -> None:

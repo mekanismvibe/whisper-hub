@@ -1023,7 +1023,7 @@
       );
       return;
     }
-    const modelShort = String(stats.model || "—");
+    const modelShort = String((stats.model_status && stats.model_status.english_model) || stats.model || "—").split("/").pop();
     const lastValue = stats.last_transcription_at ? relativeTime(stats.last_transcription_at) : "—";
     const lastSub = stats.last_transcription_at ? absoluteTime(stats.last_transcription_at) : "No transcriptions yet";
     const samples = Number(stats.latency_samples || 0);
@@ -3998,6 +3998,17 @@
         { name: "non_english", label: "Non-English speech (detect language and translate to English)", type: "checkbox", note: NON_ENGLISH_NOTE },
         { name: "translate_model", label: "Translation model", type: "translate", note: "Used for non-English audio. Must be able to translate." },
         { name: "english_engine", label: "English engine", type: "select", options: ["whisper", "parakeet"], note: "Parakeet is optional and needs the parakeet extra." },
+        {
+          name: "parakeet_model",
+          label: "Parakeet model",
+          type: "select",
+          options: ["moondream/parakeet-ultra", "moondream/parakeet-redux"],
+          labels: {
+            "moondream/parakeet-ultra": "Ultra (1.2 GB, for GPU)",
+            "moondream/parakeet-redux": "Redux (178 MB, for CPU)",
+          },
+          note: "Redux is made for CPUs: it uses no GPU memory and is slightly less accurate. Ultra is slow on a CPU. Set Device below to match.",
+        },
       ],
     },
     {
@@ -4323,7 +4334,7 @@
             options = options.filter((option) => option !== "parakeet");
           }
           if (!options.includes(values[field.name])) options.push(String(values[field.name]));
-          input = h("select", { id }, ...options.map((option) => new Option(option, option)));
+          input = h("select", { id }, ...options.map((option) => new Option((field.labels && field.labels[option]) || option, option)));
           input.value = values[field.name];
         } else if (field.type === "checkbox") {
           input = h("input", { id, type: "checkbox", checked: Boolean(values[field.name]) ? true : null });
@@ -4420,6 +4431,16 @@
     }
     refs.get("non_english").input.addEventListener("change", syncNonEnglish);
     syncNonEnglish();
+
+    // The Whisper main model is not loaded at all for English-only Parakeet.
+    function syncEngine() {
+      const parakeet = refs.get("english_engine").input.value === "parakeet";
+      refs.get("parakeet_model").wrap.hidden = !parakeet;
+      refs.get("model").wrap.hidden = parakeet && !refs.get("non_english").input.checked;
+    }
+    refs.get("english_engine").input.addEventListener("change", syncEngine);
+    refs.get("non_english").input.addEventListener("change", syncEngine);
+    syncEngine();
 
     replace($("#settings-fields"), ...containers);
     $("#settings-save-note").textContent = "";
@@ -4983,14 +5004,14 @@
       chip.className = `model-chip ${status.state || "idle"}`;
       const text = chip.querySelector(".model-status-text");
       if (text) {
-        const model = status.model || "Model";
+        const model = String(status.english_model || status.model || "Model").split("/").pop();
         text.textContent = status.state === "error" ? "Model error" : status.state === "ready" ? `${model} · ${String(status.device || "cpu").toUpperCase()}` : `${statusLabelFor(status.state)} ${model}…`;
       }
       // On narrow screens only the short label shows; the dot alone would be colour-only.
       const short = chip.querySelector(".model-status-short");
       if (short) short.textContent = statusLabelFor(status.state);
       chip.title = status.message || `Model: ${status.state}`;
-      chip.setAttribute("aria-label", `Model status: ${statusLabelFor(status.state)}${status.model ? `, ${status.model}` : ""}`);
+      chip.setAttribute("aria-label", `Model status: ${statusLabelFor(status.state)}${status.english_model || status.model ? `, ${status.english_model || status.model}` : ""}`);
     }
     const badge = $("#settings-model-badge");
     if (badge) {
@@ -5012,7 +5033,7 @@
       }
       replace(
         $("#status-meta"),
-        h("div", {}, h("dt", { text: "Main model" }), h("dd", { text: status.model || "—" })),
+        h("div", {}, h("dt", { text: "English model" }), h("dd", { text: status.english_model || status.model || "—" })),
         h("div", {}, h("dt", { text: "Translation" }), h("dd", { text: status.non_english === false ? "Off (English-only)" : status.translate_model || status.model || "—" })),
         h("div", {}, h("dt", { text: "Device" }), h("dd", { text: status.device || "—" })),
         h("div", {}, h("dt", { text: "Compute" }), h("dd", { text: status.compute_type || "—" })),

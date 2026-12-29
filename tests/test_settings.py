@@ -296,3 +296,24 @@ def test_env_locks_non_english(tmp_path):
         store.update({"non_english": False})
     # Sending the pinned value back is harmless.
     store.update({"non_english": True})
+
+
+def test_parakeet_model_can_be_changed_from_the_settings_api(tmp_path):
+    built = []
+
+    def factory(config):
+        built.append(config)
+        engine = FakeEngine()
+        engine.config = config
+        return engine
+
+    config = Config(data_dir=tmp_path, english_engine="parakeet", admin_password=ADMIN_PASSWORD, preload=False)
+    with TestClient(create_app(config, engine=factory(config), engine_factory=factory)) as client:
+        assert client.post("/api/login", json={"password": ADMIN_PASSWORD}).status_code == 200
+        response = client.post("/api/admin/settings", json={"parakeet_model": "moondream/parakeet-redux"})
+        assert response.status_code == 200, response.text
+        assert response.json()["reload_requested"] is True
+        assert client.app.state.manager.wait(5)
+        assert built[-1].parakeet_model == "moondream/parakeet-redux"
+        status = client.get("/api/admin/settings").json()["model_status"]
+        assert status["english_model"] == "moondream/parakeet-redux"

@@ -657,7 +657,10 @@ port and data directory are environment/CLI only.
 CUDA wheels Whisper needs. For Docker, build with `--build-arg EXTRAS=parakeet`.
 When the English engine is set to `parakeet`:
 
-- English audio is transcribed by Parakeet Ultra. With non-English speech
+- Settings → Models → **Parakeet model** picks the variant. **Ultra** (default) is
+  meant for a GPU. **Redux** (`moondream/parakeet-redux`, 178 MB) is made for CPUs:
+  set Device to `cpu` and it uses no GPU memory, for slightly lower accuracy.
+- English audio is transcribed by the chosen model. With non-English speech
   enabled, other languages are still handled by Whisper.
 - The runtime is **proprietary software** under the M87 Labs licence, not an
   open-source component of this project.
