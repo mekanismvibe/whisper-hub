@@ -30,7 +30,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartParser
 from starlette.middleware.gzip import GZipMiddleware
 
-from . import __version__, catalog, cuda, forwarding, hardware, live, notes, webapp
+from . import __version__, catalog, cuda, dictionary, forwarding, hardware, live, notes, webapp
 from . import jobs as jobs_module
 from .forwarding import Forwarder
 from .jobs import JobManager
@@ -127,11 +127,9 @@ def _format_limit(seconds: float) -> str:
 
 
 def _device_vocabulary(request: Request, device: dict[str, Any]) -> str | None:
-    """The device's own words, falling back to the hub-wide default."""
+    """The device's own words (or the hub-wide default) plus the shared dictionary."""
     vocabulary = (device.get("vocabulary") or "").strip()
-    if not vocabulary:
-        vocabulary = (request.app.state.config.default_vocabulary or "").strip()
-    return vocabulary or None
+    return request.app.state.dictionary.hints(vocabulary or request.app.state.config.default_vocabulary)
 
 
 async def _cached_stats(request: Request) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -193,12 +191,15 @@ async def finish_transcript(
     cleanup choice and note fields.
     """
     options = options or RequestOptions()
+    words = app.state.dictionary
+    words.apply_result(result)
     raw_text = result.text
     cleanup = await _cleaner(app).clean(
-        raw_text, mode=options.cleanup, profile=options.cleanup_profile
+        raw_text, mode=options.cleanup, profile=options.cleanup_profile, words=words.hints(None)
     )
     if cleanup.text != raw_text:
-        result.text = cleanup.text
+        # The cleanup model may have respelled a word.
+        result.text = words.apply(cleanup.text)
     original = raw_text if cleanup.status in {CLEANUP_APPLIED, CLEANUP_FAILED} else None
     if not options.save:
         return None, cleanup, original
@@ -1158,7 +1159,7 @@ def create_app(
         def on_segment(segment: dict[str, Any]) -> None:
             if stopped.is_set():
                 raise TranscriptionCancelled()
-            text = str(segment.get("text") or "")
+            text = request.app.state.dictionary.apply(str(segment.get("text") or ""))
             if text:
                 loop.call_soon_threadsafe(queue.put_nowait, text)
 
@@ -1593,6 +1594,36 @@ def create_app(
             next_cursor = encode_cursor(items[-1]["created_at"], items[-1]["id"])
         return {"items": items, "next_cursor": next_cursor, "has_more": has_more}
 
+    # Before /transcriptions/{row_id}, which would claim the path.
+    @admin.get("/transcriptions/ids")
+    async def admin_transcription_ids(request: Request) -> dict[str, Any]:
+        """Every id the history filters match, so "Select all" reaches beyond the loaded page."""
+        ids = await asyncio.to_thread(request.app.state.db.matching_ids, **_history_filters(request))
+        return {"ids": ids}
+
+    @admin.post("/transcriptions/bulk")
+    async def admin_bulk_transcriptions(request: Request) -> Any:
+        """Delete, star or export a selection. Ids that no longer exist are skipped."""
+        payload = await _json_body(request)
+        ids = payload.get("ids")
+        if not isinstance(ids, list) or not ids or any(type(item) is not int for item in ids):
+            raise ApiError(400, "Select at least one transcript.", code="invalid_ids")
+        db_ = request.app.state.db
+        action = payload.get("action")
+        if action == "export":
+            return StreamingResponse(
+                notes.markdown_chunks(db_.transcriptions_by_id(ids), "Whisper Hub notes"),
+                media_type="text/markdown; charset=utf-8",
+            )
+        if action == "delete":
+            count = await asyncio.to_thread(db_.delete_transcriptions, ids)
+        elif action == "star":
+            count = await asyncio.to_thread(db_.star_transcriptions, ids)
+        else:
+            raise ApiError(400, "action must be delete, star or export.", code="invalid_action")
+        request.app.state.stats_cache["value"] = None
+        return {"ok": True, "count": count}
+
     @admin.get("/transcriptions/{row_id}")
     async def admin_transcription(request: Request, row_id: int) -> dict[str, Any]:
         item = request.app.state.db.get_transcription(row_id)
@@ -1627,8 +1658,17 @@ def create_app(
         model_status = request.app.state.manager.status()
         model_status["model"] = current.model
         model_status["translate_model"] = current.translate_model_name
+
+        def time_saved(period: str) -> float:
+            # Typing the same words at the user's speed, minus the time spent talking.
+            typing = stats[f"spoken_words_{period}"] / current.typing_wpm * 60
+            return round(max(0.0, typing - stats[f"audio_seconds_{period}"]), 1)
+
         return {
             **stats,
+            "typing_wpm": current.typing_wpm,
+            "time_saved_seconds_total": time_saved("total"),
+            "time_saved_seconds_today": time_saved("today"),
             "per_device": per_device,
             "model": current.model,
             "translate_model": current.translate_model_name,
@@ -1682,7 +1722,7 @@ def create_app(
             data,
             prompt=fields.get("prompt"),
             language=_normalize_language(fields.get("language")),
-            vocabulary=(request.app.state.config.default_vocabulary or "").strip() or None,
+            vocabulary=request.app.state.dictionary.hints(request.app.state.config.default_vocabulary),
         )
         row, cleanup, raw_text = await finish_transcript(
             request.app,
@@ -1950,6 +1990,7 @@ def create_app(
     app.include_router(admin)
     jobs_module.register(app)
     notes.register(app)
+    dictionary.register(app)
     forwarding.register(app)
     live.register(app)
 

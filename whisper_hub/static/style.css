@@ -566,7 +566,7 @@ button {
 
 .stat-strip {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 14px;
 }
 
@@ -2111,6 +2111,10 @@ details.guide[open] summary .chev {
 @media (max-width: 940px) {
   .stat-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .stat-tile:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
   }
 
   .setup-grid {
@@ -4040,4 +4044,89 @@ details.menu > summary::-webkit-details-marker {
 
 .cleanup-meta .diff-row dd {
   margin: 0;
+}
+
+/* History: selecting several transcripts */
+.history-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-bottom: 8px;
+}
+
+.history-status .history-meta {
+  margin: 0 2px;
+}
+
+.history-status.selecting {
+  position: sticky;
+  top: 72px;
+  z-index: 5;
+  padding: 8px 10px;
+  border: 1px solid var(--accent-border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+}
+
+.history-status.selecting .history-meta {
+  display: none;
+}
+
+.bulk-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.history-status.selecting .bulk-actions {
+  width: 100%;
+}
+
+.bulk-count {
+  margin-right: auto;
+  padding: 0 4px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.entry.selecting {
+  grid-template-columns: 74px 18px minmax(0, 1fr) auto;
+}
+
+.entry.selected {
+  background: var(--accent-soft);
+}
+
+.entry-check {
+  width: 18px;
+  height: 18px;
+  margin: 1px 0 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.entry.selecting .entry-check {
+  position: relative;
+  z-index: 1;
+}
+
+@media (max-width: 820px) {
+  /* The top bar wraps onto two lines here. */
+  .history-status.selecting {
+    top: 108px;
+  }
+}
+
+@media (max-width: 620px) {
+  .entry.selecting {
+    grid-template-columns: 18px minmax(0, 1fr) auto;
+  }
+
+  .history-status.selecting .bulk-count {
+    width: 100%;
+  }
 }

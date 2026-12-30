@@ -136,7 +136,7 @@
     setup: null,
     recent: [],
     recentFilter: "all",
-    history: { items: [], cursor: null, q: "", deviceId: "", tag: "", starred: false, loading: false, loaded: false, seq: 0, rendered: 0 },
+    history: { items: [], cursor: null, q: "", deviceId: "", tag: "", starred: false, loading: false, loaded: false, seq: 0, rendered: 0, selecting: false, selected: new Set() },
     tags: [],
     jobs: [],
     jobsTimer: null,
@@ -1017,7 +1017,7 @@
       renderKeys.stats = "";
       replace(
         strip,
-        ...Array.from({ length: 8 }, () =>
+        ...Array.from({ length: 9 }, () =>
           h("div", { class: "stat-tile" }, h("div", { class: "skeleton", style: "width:100%;height:42px" }))
         )
       );
@@ -1037,6 +1037,9 @@
       stats.audio_seconds_today,
       stats.words_total,
       stats.words_today,
+      stats.time_saved_seconds_total,
+      stats.time_saved_seconds_today,
+      stats.typing_wpm,
       stats.latency_p50_ms,
       stats.latency_p95_ms,
       samples,
@@ -1070,6 +1073,12 @@
         value: formatCount(stats.words_total),
         label: "Words",
         sub: `${formatCount(stats.words_today)} today`,
+      }),
+      statTile({
+        iconName: "bolt",
+        value: formatAudioTime(stats.time_saved_seconds_total),
+        label: "Time saved",
+        sub: `${formatAudioTime(stats.time_saved_seconds_today)} today · ${stats.typing_wpm} WPM`,
       }),
       statTile({
         iconName: "gauge",
@@ -1416,13 +1425,15 @@
   // The row is a plain container. Opening it is a real <button> that covers the row
   // (stretched via ::after), and Copy is its sibling, never a button inside a button.
   function entryRow(item, { grouped = false } = {}) {
-    const row = h("article", { class: "entry" + (item.starred ? " is-starred" : ""), dataset: { entryId: String(item.id), grouped: grouped ? "1" : "" } });
+    const selecting = grouped && state.history.selecting;
+    const row = h("article", { class: "entry" + (item.starred ? " is-starred" : "") + (selecting ? " selecting" : ""), dataset: { entryId: String(item.id), grouped: grouped ? "1" : "" } });
     const open = h(
       "button",
       {
         class: "entry-open",
         type: "button",
         "aria-label": item.text ? null : "Open transcription (no text)",
+        tabindex: selecting ? "-1" : null, // the checkbox is the control while selecting
         dataset: { focusKey: `entry-${item.id}` },
       },
       item.title ? h("span", { class: "entry-title", text: item.title }) : null,
@@ -1442,7 +1453,9 @@
         h("strong", { text: grouped ? clockTime(item.created_at) : relativeTime(item.created_at) }),
         h("span", { text: grouped ? formatDuration(item.audio_duration_s) : clockTime(item.created_at) })
       ),
-      h("span", { class: "entry-dot" + (item.task === "translate" ? " translate" : ""), "aria-hidden": "true" }),
+      selecting
+        ? h("input", { class: "entry-check", type: "checkbox", "aria-label": `Select: ${snippet(item.title || item.text)}` })
+        : h("span", { class: "entry-dot" + (item.task === "translate" ? " translate" : ""), "aria-hidden": "true" }),
       h(
         "div",
         { class: "entry-body" },
@@ -1481,6 +1494,24 @@
     );
     star.addEventListener("click", () => updateNote(item, { starred: !item.starred }));
     row.append(h("div", { class: "entry-actions" }, star, copy));
+    if (selecting) {
+      const check = $(".entry-check", row);
+      const paint = () => {
+        check.checked = state.history.selected.has(item.id);
+        row.classList.toggle("selected", check.checked);
+      };
+      paint();
+      check.addEventListener("change", () => {
+        if (check.checked) state.history.selected.add(item.id);
+        else state.history.selected.delete(item.id);
+        paint();
+        renderBulkActions();
+      });
+      row.addEventListener("click", (event) => {
+        if (event.target !== check && !event.target.closest(".entry-actions")) check.click();
+      });
+      return row;
+    }
     open.addEventListener("click", () => openEntry(item.id));
     // Mouse users can click anywhere on the row; keyboard users have the button.
     row.addEventListener("click", (event) => {
@@ -1557,6 +1588,9 @@
     if (reset) {
       history.seq += 1;
       history.cursor = null;
+      // A selection belongs to the list it was made in: never act on rows a new filter hides.
+      history.selecting = false;
+      history.selected.clear();
     }
     const seq = history.seq;
     const query = new URLSearchParams({ limit: "50", ...historyFilterParams() });
@@ -1582,6 +1616,7 @@
           history.cursor = null;
           history.loaded = false;
           history.rendered = 0;
+          renderBulkActions();
           $("#history-meta").textContent = "";
           $("#load-more").hidden = true;
           $("#history-list").replaceChildren(
@@ -1618,6 +1653,7 @@
     }
     if (history.tag) filters.push(`#${history.tag}`);
     if (history.starred) filters.push("starred");
+    renderBulkActions();
     if (!history.items.length) {
       const filtered = Boolean(history.q || history.tag || history.starred);
       meta.textContent = filters.length ? `No matches for ${filters.join(" · ")}` : "";
@@ -1708,6 +1744,105 @@
       pending.push(entryRow(item, { grouped: true }));
     }
     flush();
+  }
+
+  /* ---------------------------------------------------------------- history: selection */
+
+  function setSelecting(on) {
+    state.history.selecting = on;
+    state.history.selected.clear();
+    renderHistory();
+  }
+
+  // Selects everything the current filters match, not only the rows loaded so far.
+  async function selectAllHistory() {
+    const seq = state.history.seq;
+    try {
+      const payload = await api(`/api/admin/transcriptions/ids?${new URLSearchParams(historyFilterParams())}`);
+      if (seq !== state.history.seq) return;
+      state.history.selecting = true;
+      state.history.selected = new Set(payload.ids);
+      renderHistory();
+    } catch (error) {
+      toast(error.message, "error");
+    }
+  }
+
+  function bulkRequest(action) {
+    const ids = [...state.history.selected];
+    return api("/api/admin/transcriptions/bulk", { method: "POST", body: { action, ids }, timeout: API_LONG_TIMEOUT_MS });
+  }
+
+  const countNotes = (count) => `${formatCount(count)} transcript${count === 1 ? "" : "s"}`;
+
+  async function bulkDelete() {
+    const count = state.history.selected.size;
+    const confirmed = await confirmAction({
+      title: `Delete ${countNotes(count)}?`,
+      message: "They are removed from this hub for every device. This cannot be undone.",
+      confirmLabel: `Delete ${formatCount(count)}`,
+      danger: true,
+    });
+    if (!confirmed) return;
+    const result = await bulkRequest("delete");
+    toast(`${countNotes(result.count)} deleted`);
+    refreshAfterMutation();
+  }
+
+  async function bulkStar() {
+    const result = await bulkRequest("star");
+    toast(`${countNotes(result.count)} starred`);
+    refreshAfterMutation();
+  }
+
+  async function bulkExport() {
+    const markdown = await bulkRequest("export");
+    const url = URL.createObjectURL(new Blob([markdown], { type: "text/markdown" }));
+    h("a", { href: url, download: "whisper-hub-notes.md" }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
+  function renderBulkActions() {
+    const { selecting, selected, items } = state.history;
+    const bar = $("#bulk-actions");
+    const focused = bar.contains(document.activeElement) ? document.activeElement.textContent : null;
+    const button = (label, onClick, { iconName = null, danger = false, disabled = false } = {}) => {
+      const node = h(
+        "button",
+        { class: `btn btn-sm ${danger ? "btn-danger" : "btn-secondary"}`, type: "button", disabled },
+        iconName ? icon(iconName) : null,
+        label
+      );
+      node.addEventListener("click", async () => {
+        node.disabled = true;
+        try {
+          await onClick();
+        } catch (error) {
+          toast(error.message, "error");
+        }
+        node.disabled = false;
+      });
+      return node;
+    };
+    $("#history-status").classList.toggle("selecting", selecting);
+    if (!items.length) bar.replaceChildren();
+    else if (!selecting) {
+      bar.replaceChildren(button("Select", () => setSelecting(true)), button("Select all", selectAllHistory));
+    } else {
+      const none = !selected.size;
+      bar.replaceChildren(
+        h("strong", { class: "bulk-count", role: "status", text: `${formatCount(selected.size)} selected` }),
+        button("Select all", selectAllHistory),
+        button("Star", bulkStar, { iconName: "star", disabled: none }),
+        button("Export", bulkExport, { iconName: "download", disabled: none }),
+        button("Delete", bulkDelete, { iconName: "trash", danger: true, disabled: none }),
+        button("Cancel", () => setSelecting(false))
+      );
+    }
+    if (focused) {
+      const next = $$("button", bar).find((node) => node.textContent === focused) || $("button", bar);
+      if (next) next.focus({ preventScroll: true });
+    }
   }
 
   /* ---------------------------------------------------------------- notes: filters, tags, edits */
@@ -4035,7 +4170,20 @@
           label: "Default vocabulary",
           type: "textarea",
           maxlength: 1000,
-          note: "Names, jargon and product terms Whisper should spell correctly. Used for every device that has no vocabulary of its own.",
+          note: "A spelling hint for Whisper models, used for every device that has no vocabulary of its own. Parakeet ignores it: use the dictionary in the Whisper Live app, which works with every model.",
+        },
+      ],
+    },
+    {
+      title: "Time saved",
+      fields: [
+        {
+          name: "typing_wpm",
+          label: "Your typing speed (words per minute)",
+          type: "number",
+          min: 1,
+          max: 300,
+          note: "The overview compares how long typing your transcripts would take at this speed with how long you spoke. Most people type around 40.",
         },
       ],
     },

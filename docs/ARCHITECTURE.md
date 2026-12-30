@@ -118,6 +118,14 @@ storage and forwarding. The JSON response adds `id` and `raw_text` so clients
 that cannot read headers (Apple Shortcuts) can edit the note afterwards through
 the device-scoped `/v1/notes` endpoints in `notes.py`.
 
+## Dictionary
+
+`dictionary.py` compiles the `dictionary` table into one case-insensitive pattern,
+rebuilt after every change. `finish_transcript` applies it to the text and its
+segments before cleanup and to the cleaned text again afterwards; live sessions
+also apply it to partials and committed utterances. It works on text because
+Parakeet accepts no hints; Whisper and the cleanup model get the words as hints too.
+
 ## Forwarding
 
 `forwarding.py` holds the destinations in the `destinations` table. After a
@@ -160,6 +168,7 @@ SQLite (`data/whisper.db`, mode 0600) has these tables:
 | `tags`, `transcription_tags` | tag names and the notes they are on |
 | `jobs` | background job status, progress and stored result; no audio |
 | `destinations` | forwarding destinations, their config and last delivery outcome |
+| `dictionary` | shared words and the ways they are misheard |
 | `settings` | key/value runtime settings, scrypt admin-password hash, setup flag |
 
 Schema changes are versioned in `PRAGMA user_version` and applied in order on

@@ -53,6 +53,7 @@ SETTING_NAMES: tuple[str, ...] = (
     "parakeet_model",
     "max_audio_seconds",
     "default_vocabulary",
+    "typing_wpm",
     "cleanup_enabled",
     "cleanup_provider",
     "cleanup_base_url",
@@ -102,7 +103,7 @@ def parse_value(field: str, raw: Any) -> Any:
         if isinstance(raw, bool):
             return raw
         return str(raw).strip().lower() in {"1", "true", "yes", "on"}
-    if field in {"cpu_threads", "beam_size", "translate_beam_size", "max_concurrency", "max_upload_mb", "max_audio_seconds"}:
+    if field in {"cpu_threads", "beam_size", "translate_beam_size", "max_concurrency", "max_upload_mb", "max_audio_seconds", "typing_wpm"}:
         return int(raw)
     if field in {"model_idle_unload_seconds", "lang_confidence", "cleanup_timeout_seconds"}:
         return float(raw)
@@ -283,6 +284,8 @@ def validate_values(values: dict[str, Any], *, check_models: bool = True) -> dic
     cleaned["default_vocabulary"] = " ".join(str(cleaned.get("default_vocabulary") or "").split())
     if len(cleaned["default_vocabulary"]) > 1000:
         raise SettingsError("Default vocabulary must be 1000 characters or fewer.")
+    if not 1 <= int(cleaned["typing_wpm"]) <= 300:
+        raise SettingsError("Typing speed must be between 1 and 300 words per minute.")
     cleaned["cleanup_provider"] = str(cleaned.get("cleanup_provider") or "local").strip().lower()
     if cleaned["cleanup_provider"] not in CLEANUP_PROVIDERS:
         raise SettingsError("Cleanup provider must be local or api.")

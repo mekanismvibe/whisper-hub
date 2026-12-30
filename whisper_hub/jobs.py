@@ -424,7 +424,7 @@ def register(app: FastAPI) -> None:
 
     @admin.post("/jobs")
     async def admin_create_job(request: Request) -> JSONResponse:
-        vocabulary = (request.app.state.config.default_vocabulary or "").strip() or None
+        vocabulary = request.app.state.dictionary.hints(request.app.state.config.default_vocabulary)
         return await _upload(request, request.app.state.web_device_id, vocabulary)
 
     @admin.get("/jobs/{job_id}/result")

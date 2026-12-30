@@ -30,6 +30,18 @@
     deviceLabel: $("#device-label"),
     hubDot: $("#hub-dot"),
     openSettings: $("#open-settings"),
+    openDictionary: $("#open-dictionary"),
+    dictionary: $("#dictionary"),
+    dictForm: $("#dict-form"),
+    dictWord: $("#dict-word"),
+    dictHeard: $("#dict-heard"),
+    dictError: $("#dict-error"),
+    dictSave: $("#dict-save"),
+    dictCancel: $("#dict-cancel"),
+    dictCount: $("#dict-count"),
+    dictFilter: $("#dict-filter"),
+    dictList: $("#dict-list"),
+    dictClose: $("#dict-close"),
     transcript: $("#transcript"),
     placeholder: $("#placeholder"),
     committed: $("#committed"),
@@ -170,6 +182,7 @@
   function showSetup(error = "") {
     els.main.hidden = true;
     els.openSettings.hidden = true;
+    els.openDictionary.hidden = true;
     els.setup.hidden = false;
     els.deviceLabel.textContent = "Not connected";
     els.setupIosNote.hidden = !(isIos() && !standalone());
@@ -181,6 +194,7 @@
     els.setup.hidden = true;
     els.main.hidden = false;
     els.openSettings.hidden = false;
+    els.openDictionary.hidden = false;
     els.deviceLabel.textContent = device && device.name ? device.name : "Connected";
     els.insecure.hidden = window.isSecureContext;
     renderModes();
@@ -586,6 +600,139 @@
     store(SETTINGS_STORE, settings);
   }
 
+  /* ---------------------------------------------------------------- dictionary */
+
+  let words = [];
+  let editingWord = null; // the entry in the form, or null while adding
+  let pickedText = ""; // text selected in the transcript when the button was pressed
+
+  async function dictionaryApi(path = "", method = "GET", body) {
+    let response;
+    try {
+      response = await api(`/v1/dictionary${path}`, {
+        method,
+        headers: body ? { "Content-Type": "application/json" } : {},
+        body: body ? JSON.stringify(body) : undefined,
+      });
+    } catch (error) {
+      throw new Error("Could not reach the hub.");
+    }
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error((payload.error && payload.error.message) || `The hub answered ${response.status}.`);
+    return payload;
+  }
+
+  function showDictionaryError(message = "") {
+    els.dictError.textContent = message;
+    els.dictError.hidden = !message;
+  }
+
+  function editWord(entry) {
+    editingWord = entry;
+    els.dictWord.value = entry ? entry.word : "";
+    els.dictHeard.value = entry ? entry.sounds_like.join(", ") : "";
+    els.dictSave.textContent = entry ? "Save changes" : "Add word";
+    els.dictCancel.hidden = !entry;
+    showDictionaryError();
+  }
+
+  function renderWords() {
+    const filter = els.dictFilter.value.trim().toLowerCase();
+    const shown = words.filter((entry) => [entry.word, ...entry.sounds_like].some((term) => term.toLowerCase().includes(filter)));
+    els.dictCount.textContent = words.length ? `${words.length} word${words.length === 1 ? "" : "s"}` : "No words yet";
+    els.dictFilter.hidden = words.length < 8 && !filter;
+    els.dictList.replaceChildren(
+      ...shown.map((entry) => {
+        const li = document.createElement("li");
+        const text = document.createElement("div");
+        const word = document.createElement("strong");
+        word.textContent = entry.word;
+        text.append(word);
+        if (entry.sounds_like.length) {
+          const heard = document.createElement("small");
+          heard.textContent = `misheard as ${entry.sounds_like.join(", ")}`;
+          text.append(heard);
+        }
+        const button = (label, onClick) => {
+          const node = document.createElement("button");
+          node.className = "btn small quiet";
+          node.type = "button";
+          node.textContent = label;
+          node.setAttribute("aria-label", `${label} ${entry.word}`);
+          node.addEventListener("click", onClick);
+          return node;
+        };
+        li.append(
+          text,
+          button("Edit", () => {
+            editWord(entry);
+            els.dictWord.focus();
+          }),
+          button("Delete", () => removeWord(entry))
+        );
+        return li;
+      })
+    );
+  }
+
+  async function loadWords() {
+    words = (await dictionaryApi()).data;
+    renderWords();
+  }
+
+  async function removeWord(entry) {
+    if (!window.confirm(`Delete “${entry.word}” from the dictionary?`)) return;
+    try {
+      await dictionaryApi(`/${entry.id}`, "DELETE");
+      if (editingWord && editingWord.id === entry.id) editWord(null);
+      await loadWords();
+    } catch (error) {
+      showDictionaryError(error.message);
+    }
+  }
+
+  async function submitWord(event) {
+    event.preventDefault();
+    showDictionaryError();
+    els.dictSave.disabled = true;
+    const body = { word: els.dictWord.value, sounds_like: els.dictHeard.value.split(",") };
+    try {
+      if (editingWord) await dictionaryApi(`/${editingWord.id}`, "PATCH", body);
+      else await dictionaryApi("", "POST", body);
+      editWord(null);
+      els.dictFilter.value = "";
+      await loadWords();
+    } catch (error) {
+      showDictionaryError(error.message);
+    } finally {
+      els.dictSave.disabled = false;
+    }
+  }
+
+  function openDictionary() {
+    editWord(null);
+    els.dictFilter.value = "";
+    els.dictCount.textContent = "Loading…";
+    els.dictList.replaceChildren();
+    els.dictionary.showModal();
+    if (pickedText) {
+      // Selecting a wrong word before opening fills in what was misheard.
+      els.dictHeard.value = pickedText;
+      els.dictWord.focus();
+    }
+    loadWords().catch((error) => {
+      els.dictCount.textContent = "";
+      showDictionaryError(error.message);
+    });
+  }
+
+  function rememberSelection() {
+    const selection = window.getSelection();
+    const inside = selection && selection.rangeCount && els.transcript.contains(selection.getRangeAt(0).commonAncestorContainer);
+    const text = inside ? selection.toString().replace(/\s+/g, " ").replace(/^[\s.,;:!?]+|[\s.,;:!?]+$/g, "") : "";
+    pickedText = text.length <= 80 ? text : "";
+  }
+
   /* ---------------------------------------------------------------- wiring */
 
   function wire() {
@@ -619,7 +766,7 @@
     const spaceIsOurs = (event) => {
       if (event.code !== "Space" && event.key !== " ") return false;
       if (event.ctrlKey || event.metaKey || event.altKey) return false;
-      if (els.main.hidden || els.settings.open) return false;
+      if (els.main.hidden || els.settings.open || els.dictionary.open) return false;
       const target = event.target;
       return !(target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)));
     };
@@ -663,6 +810,17 @@
       store(RECENT_STORE, []);
       renderRecent();
     });
+
+    // Before the click: pressing the button can clear the selection.
+    els.openDictionary.addEventListener("pointerdown", rememberSelection);
+    els.openDictionary.addEventListener("click", () => {
+      openDictionary();
+      pickedText = "";
+    });
+    els.dictForm.addEventListener("submit", submitWord);
+    els.dictCancel.addEventListener("click", () => editWord(null));
+    els.dictFilter.addEventListener("input", renderWords);
+    els.dictClose.addEventListener("click", () => els.dictionary.close());
 
     els.openSettings.addEventListener("click", openSettings);
     els.settings.addEventListener("close", saveSettings);

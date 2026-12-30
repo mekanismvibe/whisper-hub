@@ -167,14 +167,19 @@ class TextCleaner:
             return response.json()
 
     async def clean(
-        self, text: str, *, mode: str | None = None, profile: str | None = None
+        self,
+        text: str,
+        *,
+        mode: str | None = None,
+        profile: str | None = None,
+        words: str | None = None,
     ) -> CleanupOutcome:
         """Clean ``text``. ``mode`` (on/off) and ``profile`` are a request's own choices.
 
         ``off`` skips cleanup. ``on`` or a known profile run it even when cleanup is off
         in the settings, as long as a cleanup model is configured. An unknown profile
         falls back to the main prompt and reports a warning instead of failing the
-        dictation.
+        dictation. ``words`` lists dictionary words the model must not respell.
         """
         if mode == MODE_OFF:
             return CleanupOutcome(text, OFF)
@@ -200,6 +205,8 @@ class TextCleaner:
             return CleanupOutcome(text, SKIPPED, profile=used_profile, warning=warning)
         if len(text) > MAX_INPUT_CHARS:
             return CleanupOutcome(text, SKIPPED, model=self.model, profile=used_profile, warning=warning)
+        if words:
+            prompt = f"{prompt}\n\nKeep these names and terms spelled exactly like this: {words}"
         started = time.perf_counter()
         if self.wire_effort is None:
             reasoning = REASONING_DEFAULT

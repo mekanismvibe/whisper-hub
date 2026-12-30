@@ -588,6 +588,67 @@ input[type="text"]:focus {
   margin-top: 22px;
 }
 
+/* ------------------------------------------------------------ dictionary */
+
+.sheet h2:focus {
+  outline: none;
+}
+
+.optional {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+#dict-heard-note {
+  margin: 6px 0 0;
+}
+
+.dict-form-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.dict-form-actions .primary {
+  flex: 1;
+}
+
+.dict-count {
+  margin: 22px 0 8px;
+  color: var(--text-2);
+  font-size: 13.5px;
+}
+
+.dict-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.dict-list li {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+}
+
+.dict-list li div {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.dict-list small {
+  display: block;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.dict-list .btn {
+  padding: 0 10px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .record.hint,
   .spinner {

@@ -235,7 +235,7 @@ def test_fresh_database_is_migrated_to_the_current_version(tmp_path: Path):
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         devices = {row[1] for row in conn.execute("PRAGMA table_info(devices)")}
         rows = {row[1] for row in conn.execute("PRAGMA table_info(transcriptions)")}
-    assert version == 4
+    assert version == 5
     assert "vocabulary" in devices
     assert {"raw_text", "cleanup_status", "cleanup_model", "cleanup_ms"} <= rows
     assert {"title", "starred", "edited_at"} <= rows

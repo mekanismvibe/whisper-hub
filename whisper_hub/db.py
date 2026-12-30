@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import re
 import sqlite3
 import threading
@@ -92,7 +93,7 @@ END;
 # Schema versions, applied in order on every start and recorded in ``PRAGMA user_version``.
 # ``CREATE TABLE IF NOT EXISTS`` above only covers the original tables: without these,
 # a new column would silently be missing on existing installs.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -178,7 +179,21 @@ def _migration_4(conn: sqlite3.Connection) -> None:
     )
 
 
-MIGRATIONS = ((2, _migration_2), (3, _migration_3), (4, _migration_4))
+def _migration_5(conn: sqlite3.Connection) -> None:
+    # The shared dictionary: words and the ways they are misheard (a JSON list).
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS dictionary (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            word TEXT NOT NULL,
+            sounds_like_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+
+
+MIGRATIONS = ((2, _migration_2), (3, _migration_3), (4, _migration_4), (5, _migration_5))
 
 TAG_SEPARATOR = "\x1f"
 
@@ -618,16 +633,10 @@ class Database:
         starred: bool = False,
         tag: str | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
-        clauses, params = self._filters(device_id=device_id, starred=starred, tag=tag)
-        query = fts_query(q or "")
-        if query:
-            clauses.append(
-                "t.id IN (SELECT rowid FROM transcriptions_fts WHERE transcriptions_fts MATCH ?)"
-            )
-            params.append(query)
-        elif (q or "").strip():
-            # Punctuation/emoji-only search: nothing can match, not "everything matches".
+        filters = self._filters(device_id=device_id, q=q, starred=starred, tag=tag)
+        if filters is None:
             return [], False
+        clauses, params = filters
         if before is not None:
             clauses.append("(t.created_at, t.id) < (?, ?)")
             params.extend([before[0], before[1]])
@@ -645,8 +654,13 @@ class Database:
 
     @staticmethod
     def _filters(
-        *, device_id: int | None = None, starred: bool = False, tag: str | None = None
-    ) -> tuple[list[str], list[Any]]:
+        *,
+        device_id: int | None = None,
+        q: str | None = None,
+        starred: bool = False,
+        tag: str | None = None,
+    ) -> tuple[list[str], list[Any]] | None:
+        """WHERE clauses for the history filters, or None when nothing can match."""
         clauses: list[str] = []
         params: list[Any] = []
         if device_id is not None:
@@ -660,6 +674,15 @@ class Database:
                 " JOIN tags g ON g.id = tt.tag_id WHERE g.name = ? COLLATE NOCASE)"
             )
             params.append(tag)
+        query = fts_query(q or "")
+        if query:
+            clauses.append(
+                "t.id IN (SELECT rowid FROM transcriptions_fts WHERE transcriptions_fts MATCH ?)"
+            )
+            params.append(query)
+        elif (q or "").strip():
+            # Punctuation/emoji-only search: nothing can match, not "everything matches".
+            return None
         return clauses, params
 
     def update_transcription(
@@ -727,17 +750,86 @@ class Database:
             cur = conn.execute("DELETE FROM transcriptions WHERE id = ?", (row_id,))
             return cur.rowcount > 0
 
+    def matching_ids(
+        self,
+        *,
+        device_id: int | None = None,
+        q: str | None = None,
+        starred: bool = False,
+        tag: str | None = None,
+    ) -> list[int]:
+        """Ids of every transcript the history filters match, newest first."""
+        filters = self._filters(device_id=device_id, q=q, starred=starred, tag=tag)
+        if filters is None:
+            return []
+        clauses, params = filters
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                f"SELECT t.id FROM transcriptions t{where} ORDER BY t.created_at DESC, t.id DESC", params
+            ).fetchall()
+        finally:
+            conn.close()
+        return [int(row["id"]) for row in rows]
+
+    def transcriptions_by_id(self, ids: list[int]) -> Iterator[list[dict[str, Any]]]:
+        """The given transcripts in chronological order, in pages (ids grow with time)."""
+        ordered = sorted(set(ids))
+        for start in range(0, len(ordered), 500):
+            chunk = ordered[start : start + 500]
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    TRANSCRIPTION_QUERY
+                    + f" WHERE t.id IN ({', '.join('?' * len(chunk))}) ORDER BY t.id ASC",
+                    chunk,
+                ).fetchall()
+            finally:
+                conn.close()
+            yield [self._transcription(row) for row in rows]
+
+    def delete_transcriptions(self, ids: list[int]) -> int:
+        with self._write_lock, self._connect() as conn:
+            before = conn.total_changes
+            deleted = 0
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                deleted += conn.execute(
+                    f"DELETE FROM transcriptions WHERE id IN ({', '.join('?' * len(chunk))})", chunk
+                ).rowcount
+            if conn.total_changes != before:
+                # Merge FTS segments so deleted tokens leave the index blobs too.
+                conn.execute("INSERT INTO transcriptions_fts(transcriptions_fts) VALUES('optimize')")
+        return deleted
+
+    def star_transcriptions(self, ids: list[int]) -> int:
+        with self._write_lock, self._connect() as conn:
+            return sum(
+                conn.execute(
+                    "UPDATE transcriptions SET starred = 1 "
+                    f"WHERE id IN ({', '.join('?' * len(ids[start : start + 500]))})",
+                    ids[start : start + 500],
+                ).rowcount
+                for start in range(0, len(ids), 500)
+            )
+
     def stats(self) -> dict[str, Any]:
         local_now = datetime.now().astimezone()
         local_midnight = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
         today = local_midnight.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         # Words are counted in SQL (whitespace runs are not collapsed, so the count is a
         # close estimate) to avoid pulling every transcript into memory.
+        words = (
+            "CASE WHEN TRIM(text) = '' THEN 0 ELSE "
+            "LENGTH(TRIM(text)) - LENGTH(REPLACE(TRIM(text), ' ', '')) + 1 END"
+        )
+        # Notes saved without audio were typed, not spoken: they save no typing time.
         totals = (
             "SELECT COUNT(*) AS total, "
             "COALESCE(SUM(audio_duration_s), 0) AS audio_seconds, "
-            "COALESCE(SUM(CASE WHEN TRIM(text) = '' THEN 0 ELSE "
-            "LENGTH(TRIM(text)) - LENGTH(REPLACE(TRIM(text), ' ', '')) + 1 END), 0) AS words "
+            f"COALESCE(SUM({words}), 0) AS words, "
+            f"COALESCE(SUM(CASE WHEN audio_duration_s > 0 THEN {words} ELSE 0 END), 0) AS spoken_words "
             "FROM transcriptions"
         )
         conn = self._connect()
@@ -769,6 +861,8 @@ class Database:
             "audio_seconds_today": round(float(today_row["audio_seconds"] or 0), 1),
             "words_total": int(overall["words"] or 0),
             "words_today": int(today_row["words"] or 0),
+            "spoken_words_total": int(overall["spoken_words"] or 0),
+            "spoken_words_today": int(today_row["spoken_words"] or 0),
             "latency_p50_ms": _percentile(latencies, 0.50),
             "latency_p95_ms": _percentile(latencies, 0.95),
             "latency_samples": len(latencies),
@@ -792,15 +886,10 @@ class Database:
         A fresh connection per page: the export streams from a worker thread and must not
         hold a read transaction (or a connection) across yields.
         """
-        clauses, params = self._filters(device_id=device_id, starred=starred, tag=tag)
-        query = fts_query(q or "")
-        if query:
-            clauses.append(
-                "t.id IN (SELECT rowid FROM transcriptions_fts WHERE transcriptions_fts MATCH ?)"
-            )
-            params.append(query)
-        elif (q or "").strip():
+        filters = self._filters(device_id=device_id, q=q, starred=starred, tag=tag)
+        if filters is None:
             return
+        clauses, params = filters
         extra = "".join(f" AND {clause}" for clause in clauses)
         after: tuple[str, int] = ("", 0)
         while True:
@@ -880,6 +969,47 @@ class Database:
     def delete_setting(self, key: str) -> None:
         with self._write_lock, self._connect() as conn:
             conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+
+    # ------------------------------------------------------------------ dictionary
+
+    @staticmethod
+    def _dictionary_entry(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "word": row["word"],
+            "sounds_like": json.loads(row["sounds_like_json"]),
+            "created_at": row["created_at"],
+        }
+
+    def list_dictionary(self) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT * FROM dictionary ORDER BY word COLLATE NOCASE, id").fetchall()
+        finally:
+            conn.close()
+        return [self._dictionary_entry(row) for row in rows]
+
+    def create_dictionary_entry(self, word: str, sounds_like_json: str) -> dict[str, Any]:
+        with self._write_lock, self._connect() as conn:
+            row = conn.execute(
+                "INSERT INTO dictionary (word, sounds_like_json, created_at) VALUES (?, ?, ?) RETURNING *",
+                (word, sounds_like_json, utc_now_iso()),
+            ).fetchone()
+            return self._dictionary_entry(row)
+
+    def update_dictionary_entry(
+        self, entry_id: int, word: str, sounds_like_json: str
+    ) -> dict[str, Any]:
+        with self._write_lock, self._connect() as conn:
+            row = conn.execute(
+                "UPDATE dictionary SET word = ?, sounds_like_json = ? WHERE id = ? RETURNING *",
+                (word, sounds_like_json, entry_id),
+            ).fetchone()
+            return self._dictionary_entry(row)
+
+    def delete_dictionary_entry(self, entry_id: int) -> bool:
+        with self._write_lock, self._connect() as conn:
+            return conn.execute("DELETE FROM dictionary WHERE id = ?", (entry_id,)).rowcount > 0
 
     # ------------------------------------------------------------------ jobs
 

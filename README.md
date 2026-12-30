@@ -39,7 +39,12 @@ cloud, no audio files.
 - Forwarding: send finished transcripts to a webhook, an ntfy push or a Markdown
   folder (for example an Obsidian vault), for all devices or just some.
 - Usage stats: audio minutes, words and median/p95 latency, per device.
-- Per-device custom vocabulary so names and jargon are spelled correctly.
+- A shared [dictionary](#dictionary) that corrects names and jargon with every
+  model, plus per-device vocabulary hints for Whisper.
+- Select transcripts in the history (or everything a filter matches) to delete,
+  star or export them together.
+- Time saved: how much longer typing your transcripts would have taken at your
+  own typing speed.
 - One-click key rotation per device.
 - Optional LLM text cleanup that removes "um", "like" and other fillers from the
   finished transcript (off by default; local server or hosted API).
@@ -486,14 +491,35 @@ and Dictate's global real-time switch. Dictate then streams to the hub's
 - **Whispering**: add a custom OpenAI connection with the base URL and key. It
   copies text rather than pasting.
 
+## Dictionary
+
+Teach the hub a word and it is always written your way. In
+[Whisper Live](#whisper-live-the-installable-app), tap the book next to the
+settings icon to add, edit and delete words. Each entry is the word as it should
+be written, plus (optionally) what the model tends to hear instead:
+
+| Word | Misheard as | Effect |
+| --- | --- | --- |
+| `TinyASR` | | "tiny asr", "Tiny ASR" → `TinyASR` |
+| `Kubernetes` | `cooper netties` | "cooper netties" → `Kubernetes` |
+
+Select a wrong word in the transcript before tapping the book to fill in the
+second field. The dictionary is shared by every device and works with every model
+because it corrects the text itself: live text, uploads, jobs and subtitles. The
+words are also sent as hotwords to Whisper and added to the text cleanup prompt,
+so with cleanup on they reach your cleanup provider.
+
+Any paired device can use the API: `GET`/`POST /v1/dictionary` and
+`PATCH`/`DELETE /v1/dictionary/{id}` with `{"word": "…", "sounds_like": ["…"]}`.
+
 ## Custom vocabulary
 
 Whisper spells unusual words better when it is told about them. Each device can
 carry its own vocabulary (Devices → edit → **Custom vocabulary**); devices
 without one use the hub-wide **Default vocabulary** in Settings. Both are passed
-to Whisper as hotwords. Names, product terms and abbreviations work best, for
-example `Proxmox, Kubernetes, Kubernetes Ingress`. A vocabulary is a hint, not a
-dictionary: it never replaces what was said.
+to Whisper as hotwords; Parakeet cannot use them and ignores them. Names, product terms and abbreviations work best, for
+example `Proxmox, Kubernetes, Kubernetes Ingress`. A vocabulary is only a hint; the
+[dictionary](#dictionary) above always applies.
 
 ## Text cleanup (optional)
 
@@ -623,6 +649,7 @@ port and data directory are environment/CLI only.
 | `WHUB_MAX_UPLOAD_MB` | `100` | Upload limit |
 | `WHUB_MAX_AUDIO_SECONDS` | `1800` | Longest clip that will be decoded; 0 = no limit |
 | `WHUB_DEFAULT_VOCABULARY` | — | Hotwords for devices without their own vocabulary |
+| `WHUB_TYPING_WPM` | `40` | Your typing speed, for the time saved figure |
 | `WHUB_TRUSTED_PROXIES` | `127.0.0.1` | Proxies whose `X-Forwarded-For` is trusted (env/CLI only) |
 | `WHUB_CLEANUP_ENABLED` | `false` | Run the text cleanup pass |
 | `WHUB_CLEANUP_PROVIDER` | `local` | `local` or `api` |

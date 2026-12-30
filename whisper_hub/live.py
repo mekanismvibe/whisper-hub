@@ -272,6 +272,7 @@ class LiveSession:
                 beam_size=None if final else 1,
                 without_timestamps=True,
             )
+        self.app.state.dictionary.apply_result(result)
         self.decode_ms += int((time.perf_counter() - started) * 1000)
         self.model = result.model or self.model
         self.language = result.detected_language or self.language
@@ -303,7 +304,7 @@ class LiveSession:
     @property
     def vocabulary(self) -> str | None:
         vocabulary = (self.device.get("vocabulary") or "").strip()
-        return vocabulary or (self.app.state.config.default_vocabulary or "").strip() or None
+        return self.app.state.dictionary.hints(vocabulary or self.app.state.config.default_vocabulary)
 
     async def commit(self, cut: float | None = None, *, forced: bool = False) -> None:
         """Finalize the open utterance up to ``cut`` seconds into the buffer (all if None).

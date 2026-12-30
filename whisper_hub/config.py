@@ -143,6 +143,8 @@ class Config:
     # Words and names Whisper should spell correctly when a device has no vocabulary of
     # its own (faster-whisper hotwords).
     default_vocabulary: str = ""
+    # The user's own typing speed in words per minute, for the "time saved" figure.
+    typing_wpm: int = 40
     # Reverse proxies whose X-Forwarded-For header may be trusted for client addresses.
     trusted_proxies: str = "127.0.0.1"
     # Optional LLM pass over the finished transcript (off by default).
@@ -185,6 +187,8 @@ class Config:
             raise ValueError("WHUB_PARAKEET_MODEL cannot be empty")
         if self.max_audio_seconds < 0:
             raise ValueError("WHUB_MAX_AUDIO_SECONDS cannot be negative")
+        if not 1 <= self.typing_wpm <= 300:
+            raise ValueError("WHUB_TYPING_WPM must be between 1 and 300")
         if self.cleanup_provider not in CLEANUP_PROVIDERS:
             raise ValueError("WHUB_CLEANUP_PROVIDER must be local or api")
         if self.cleanup_timeout_seconds <= 0:
@@ -251,6 +255,7 @@ class Config:
             parakeet_model=(get("PARAKEET_MODEL") or "moondream/parakeet-ultra").strip(),
             max_audio_seconds=_parse_int(get("MAX_AUDIO_SECONDS"), 1800, "WHUB_MAX_AUDIO_SECONDS"),
             default_vocabulary=(get("DEFAULT_VOCABULARY") or "").strip(),
+            typing_wpm=_parse_int(get("TYPING_WPM"), 40, "WHUB_TYPING_WPM"),
             trusted_proxies=(get("TRUSTED_PROXIES") or "127.0.0.1").strip(),
             cleanup_enabled=_parse_bool(get("CLEANUP_ENABLED"), False),
             cleanup_provider=(get("CLEANUP_PROVIDER") or "local").strip().lower(),
