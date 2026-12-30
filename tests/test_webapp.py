@@ -19,6 +19,7 @@ def test_app_page_links_manifest_icons_and_versioned_assets(client: TestClient):
     assert f"/static/live/live.js?v={ASSET_VERSIONS['/static/live/live.js']}" in page
     assert f"/static/live/live.css?v={ASSET_VERSIONS['/static/live/live.css']}" in page
     assert "__LIVE" not in page
+    assert '<a class="icon-btn" id="open-dashboard" href="/" target="_blank"' in page
     again = client.get("/app/", headers={"If-None-Match": response.headers["etag"]})
     assert again.status_code == 304
 

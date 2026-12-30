@@ -264,6 +264,9 @@ install properly or keep working offline. See
    focus. The final text is copied to the clipboard, saved to the history and
    kept in a short **Recent** list on the device.
 
+The arrow icon at the top opens the full dashboard in the browser; it asks for the
+dashboard password if you are not signed in there.
+
 **Default / Prompt / Raw** above the button choose the cleanup for the next
 session (Prompt uses the `prompt` profile, Raw skips cleanup). Settings can turn
 off auto-start, auto-copy, the screen wake lock and saving to the history.
